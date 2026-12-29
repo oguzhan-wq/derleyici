@@ -1,0 +1,52 @@
+name: Python masaustu paket uyumlulugu
+on:
+  workflow_dispatch:
+  push:
+    branches: [deneme/python-masaustu-20261229]
+    paths:
+      - '.github/workflows/python-masaustu.yml'
+      - 'ornekler/python-masaustu/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-tk-sqlite:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Build CLI and verify dependencies
+        shell: pwsh
+        run: |
+          cargo +stable build --locked --release --bin tezgah
+          if ($LASTEXITCODE) { throw 'Tezgâh CLI derlenemedi.' }
+          python -m pip install --only-binary=:all: pyinstaller==6.22.3 pyinstaller-hooks-contrib==2026.11
+          if ($LASTEXITCODE) { throw 'Paketleyici kurulamadı.' }
+          python -B -c "import tkinter; print('Tcl', tkinter.Tcl().eval('info patchlevel'))"
+          if ($LASTEXITCODE) { throw 'Python Tcl/Tk çalışma zamanı bulunamadı.' }
+      - name: Package and exercise actual Tk widgets and SQLite
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s ornekler/python-masaustu -p test_model.py
+          if ($LASTEXITCODE) { throw 'SQLite birim testleri başarısız.' }
+          python -B ornekler/python-masaustu/verify_package.py target/release/tezgah.exe --report python-masaustu.json
+          if ($LASTEXITCODE) { throw 'Bağımsız Windows uygulaması doğrulanamadı.' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Python-Masaustu-Tk-SQLite-Testi
+          path: python-masaustu.json
+          if-no-files-found: error
+          retention-days: 30
