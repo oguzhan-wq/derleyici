@@ -1,0 +1,55 @@
+name: Tezgah 0.7.3 seviye 1 ve 3 fizibilite olcumu
+on:
+  push:
+    branches: [deneme/073-sikistirma-denge]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired-windows:
+    runs-on: windows-2022
+    timeout-minutes: 16
+    env:
+      PYTHONUTF8: '1'
+      TEZGAH_MEASURED_RUN: '52573828049'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: Tezgah-0.7.3-Windows-x64
+          run-id: ${{ env.TEZGAH_MEASURED_RUN }}
+          github-token: ${{ github.token }}
+          path: exact-release
+      - name: Install verified 0.7.3 and compare two compression levels
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $setup = (Get-Item -LiteralPath 'exact-release/Tezgah-0.7.3-Kurulum-x64.exe').FullName
+          $digest = ((Get-Content -LiteralPath 'exact-release/SHA256SUMS.txt' -Raw).Trim() -split ' +')[0]
+          if ($digest -notmatch '^[0-9a-fA-F]{64}$' -or (Get-FileHash -LiteralPath $setup).Hash -ne $digest) {
+            throw 'Installer digest differs.'
+          }
+          $install = Join-Path $env:RUNNER_TEMP 'Tezgah Balance Benchmark'
+          if (Test-Path -LiteralPath $install) { throw 'Expected an empty installer destination.' }
+          $proc = Start-Process -FilePath $setup -ArgumentList "/S /D=$install" -Wait -PassThru
+          if ($proc.ExitCode) { throw "Installer failed: $($proc.ExitCode)" }
+          $env:TEZGAH_MEASURED_SETUP_SHA256 = $digest
+          $venv = Join-Path $env:RUNNER_TEMP 'balance-venv'
+          python -m venv $venv
+          $py = Join-Path $venv 'Scripts\python.exe'
+          & $py -m pip install --only-binary=:all: -r ci/python_fixture/requirements.txt
+          & $py -m pip check
+          & $py -u ci/benchmark_python_balance.py --cli (Join-Path $install 'tezgah.exe') --report python-balance-073.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tezgah-0.7.3-Sikistirma-Denge-Deneyi
+          path: python-balance-073.json
+          if-no-files-found: error
+          retention-days: 30
