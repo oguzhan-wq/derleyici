@@ -1,0 +1,39 @@
+name: Derin Windows isci olcumu
+on:
+  push:
+    branches: [deneme/derin-isci-olcumu-20261229]
+permissions:
+  contents: read
+jobs:
+  deep:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Compile and set up measurements
+        shell: pwsh
+        run: |
+          cargo +stable build --locked --release --bin tezgah
+          if ($LASTEXITCODE) { throw 'Build failed.' }
+          python -m pip install --only-binary=:all: 'psutil==7.2.2'
+          if ($LASTEXITCODE) { throw 'Dependency install failed.' }
+      - name: Three rounds of real 97-unit C++ builds
+        shell: pwsh
+        run: |
+          python -u olcum/isci-butcesi.py target/release/tezgah.exe --units 96 --rounds 3 --workers 1 2 4 --work-root "$env:RUNNER_TEMP" |
+            Tee-Object -FilePath windows-97.jsonl
+          if ($LASTEXITCODE) { throw 'Measurement failed.' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tezgah-Windows-97-dosya-olcumu
+          path: windows-97.jsonl
+          if-no-files-found: error
+          retention-days: 30
