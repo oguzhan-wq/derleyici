@@ -1,0 +1,85 @@
+name: Tezgah 0.7.3 kurulu arayüz derleme denemesi
+on:
+  push:
+    branches: [deneme/073-arayuz-derleme]
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  installed-ui-build:
+    if: github.repository == 'oguzhan-wq/derleyici'
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: Tezgah-0.7.3-Windows-x64
+          run-id: 52573828049
+          github-token: ${{ github.token }}
+          repository: oguzhan-wq/derleyici
+          path: ${{ runner.temp }}/tez073-pinned-setup
+      - name: Verify and install the exact released file
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          if (!$IsWindows -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_ACTIONS -ne 'true') {
+              throw 'Run only on a disposable GitHub-hosted Windows runner.'
+          }
+          $exe = Join-Path $env:RUNNER_TEMP 'tez073-pinned-setup\Tezgah-0.7.3-Kurulum-x64.exe'
+          $expected = '19f1914cc80aa9b742084dc1092287a15138cf6bf2cf05b187ee260b72aae220'
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash -ne $expected) {
+              throw 'The installer does not match the released Tezgah 0.7.3.'
+          }
+          $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('CurrentUser', 'Registry32')
+          $appKey = 'Software\Tezgah'
+          $uninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Tezgah'
+          $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Tezgah'
+          if ($registry.OpenSubKey($appKey) -or $registry.OpenSubKey($uninstallKey) -or (Test-Path -LiteralPath $menu)) {
+              throw 'Leave any previously installed copy untouched.'
+          }
+          $install = Join-Path $env:RUNNER_TEMP ("Tezgah 073 UI " + [guid]::NewGuid().ToString('N'))
+          $proc = Start-Process -FilePath $exe -ArgumentList "/S /D=$install" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Installer exited $($proc.ExitCode)" }
+          $reg = $registry.OpenSubKey($uninstallKey)
+          if (!$reg -or $reg.GetValue('DisplayVersion') -ne '0.7.3' -or $reg.GetValue('InstallLocation') -ne $install) {
+              throw 'Installed registration does not match the isolated path.'
+          }
+          $reg.Dispose()
+          $registry.Dispose()
+          $version = & "$install\tezgah.exe" --version
+          if ($LASTEXITCODE -or $version -notlike '* 0.7.3') { throw 'Unexpected installed CLI version' }
+          "TZ_RELEASE_INSTALL=$install" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+      - name: Install the pinned packager into a disposable environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $venv = Join-Path $env:RUNNER_TEMP 'tez073-ui-venv'
+          python -m venv $venv
+          if ($LASTEXITCODE) { throw 'Python environment was not created.' }
+          & "$venv\Scripts\python.exe" -m pip install --disable-pip-version-check --only-binary=:all: 'PyInstaller==6.22.3' 'pyinstaller-hooks-contrib==2026.11' 'altgraph==0.17.5' 'packaging==26.4' 'setuptools==84.2.1' 'pefile==2023.2.7' 'pywin32-ctypes==0.2.3'
+          if ($LASTEXITCODE) { throw 'Pinned packaging dependencies were not installed.' }
+          "TZ_TEST_PYTHON=$venv\Scripts\python.exe" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding utf8
+      - name: Build and rebuild a synthetic ZIP from the real installed GUI
+        shell: pwsh
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          & $env:TZ_TEST_PYTHON -B -u ci/check_installed_ui_build.py --gui "$env:TZ_RELEASE_INSTALL\tezgah-masa.exe" --report "$env:RUNNER_TEMP\tez073-ui-build.json"
+          if ($LASTEXITCODE) { throw 'The installed GUI build smoke test failed.' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tezgah-0.7.3-Installed-UI-Build
+          path: ${{ runner.temp }}/tez073-ui-build.json
+          if-no-files-found: error
+          retention-days: 14
