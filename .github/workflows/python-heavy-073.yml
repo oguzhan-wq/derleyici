@@ -1,0 +1,69 @@
+name: Tezgah 0.7.3 bilimsel ZIP karsilastirmasi
+on:
+  push:
+    branches: [deneme/073-buyuk-python]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired-heavy-zip:
+    runs-on: windows-2022
+    timeout-minutes: 28
+    env:
+      PYTHONUTF8: '1'
+      TEZGAH_MEASURED_RUN: '52573828049'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Prepare pinned scientific and packaging tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m venv "$env:RUNNER_TEMP\heavy-venv"
+          $py = "$env:RUNNER_TEMP\heavy-venv\Scripts\python.exe"
+          & $py -m pip install --only-binary=:all: -r ci/python_fixture/requirements.txt -r ci/heavy_fixture/requirements.txt
+          & $py -m pip check
+      - name: Wait for the exact 0.7.3 native artifact
+        timeout-minutes: 12
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run watch $env:TEZGAH_MEASURED_RUN -R oguzhan-wq/derleyici --interval 15 --exit-status
+          if ($LASTEXITCODE) { throw 'The candidate native run failed.' }
+      - uses: actions/download-artifact@v4
+        with:
+          name: Tezgah-0.7.3-Windows-x64
+          path: exact-release
+          run-id: ${{ env.TEZGAH_MEASURED_RUN }}
+          github-token: ${{ github.token }}
+      - name: Run paired standard and fast trials using the shipped binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $setup = (Get-Item -LiteralPath 'exact-release/Tezgah-0.7.3-Kurulum-x64.exe').FullName
+          $digest = ((Get-Content -LiteralPath 'exact-release/SHA256SUMS.txt' -Raw).Trim() -split ' +')[0]
+          if ($digest -notmatch '^[0-9a-fA-F]{64}$' -or (Get-FileHash -LiteralPath $setup).Hash -ne $digest) {
+            throw 'Installer digest differs.'
+          }
+          $install = Join-Path $env:RUNNER_TEMP 'Tezgah Heavy ZIP Benchmark'
+          if (Test-Path -LiteralPath $install) { throw 'The installer destination is not fresh.' }
+          $proc = Start-Process -FilePath $setup -ArgumentList "/S /D=$install" -Wait -PassThru
+          if ($proc.ExitCode) { throw "Installer failed: $($proc.ExitCode)" }
+          $cli = Join-Path $install 'tezgah.exe'
+          if ((& $cli --version) -notmatch ' 0\.7\.3$') { throw 'Wrong installed CLI version.' }
+          $env:TEZGAH_MEASURED_SETUP_SHA256 = $digest
+          & "$env:RUNNER_TEMP\heavy-venv\Scripts\python.exe" -u ci/benchmark_heavy_compression.py --cli $cli --report scientific-zip-073.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tezgah-0.7.3-Bilimsel-ZIP-Karsilastirmasi
+          path: scientific-zip-073.json
+          if-no-files-found: error
+          retention-days: 30
