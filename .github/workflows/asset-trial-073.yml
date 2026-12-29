@@ -1,0 +1,43 @@
+name: Tezgah veri analizi önbelleği deneyi
+on:
+  push:
+    branches: [deneme/073-veri-taramasi]
+permissions:
+  contents: read
+jobs:
+  disposable-windows-control:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: '1'
+      PYTHONNOUSERSITE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Prepare pinned disposable packaging environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install stable --profile minimal
+          python -m venv "$env:RUNNER_TEMP\trial-env"
+          $p = "$env:RUNNER_TEMP\trial-env\Scripts\python.exe"
+          & $p -m pip install --only-binary=:all: -r ci/python_fixture/requirements.txt
+          & $p -m pip check
+      - name: Run guarded test-only worker on synthetic files
+        shell: pwsh
+        run: |
+          $p = "$env:RUNNER_TEMP\trial-env\Scripts\python.exe"
+          & $p -B -u ci/run_asset_trial.py --report trial.json
+          if ($LASTEXITCODE) { throw 'Deney doğrulanmadı; yayın paketi üretilmedi.' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tezgah-veri-analizi-deneyi
+          path: trial.json
+          if-no-files-found: error
+          retention-days: 30

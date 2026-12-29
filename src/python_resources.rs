@@ -1,6 +1,9 @@
 //! Explicit PyInstaller resources: no wildcard collection or path redirects.
 //! Builds are trusted-code execution, not a sandbox. Snapshot first so a
 //! concurrent ordinary edit cannot change what PyInstaller is collecting.
+#[cfg(test)]
+pub(crate) mod asset_trial;
+
 use crate::{
     archive::{checked_name, plain, stream},
     engine::CancelToken,
@@ -144,6 +147,8 @@ impl Set {
             return Err("python_hidden_imports: tekrarsız, noktayla ayrılmış ASCII modül adları kullanın (en fazla 128).".into());
         }
         let stage = run_dir.join(".tezgah-python-data");
+        #[cfg(test)]
+        let stage = asset_trial::choose(root, stage);
         let mut assets = Vec::new();
         let mut destinations = BTreeSet::new();
         let mut remaining = MAX_TOTAL;

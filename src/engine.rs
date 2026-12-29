@@ -773,6 +773,19 @@ pub fn execute(
                     if !workspace.shared() {
                         python_resource_source =
                             Some(crate::python_stamp::fingerprint(root, environment, cancel)?);
+                        #[cfg(test)]
+                        if let (Some(snapshot), Some(source)) =
+                            (&python_resource_snapshot, python_resource_source)
+                        {
+                            crate::python_resources::asset_trial::begin(
+                                root,
+                                snapshot,
+                                source,
+                                &step.program,
+                                e.python_dynamic_imports,
+                                cancel,
+                            )?;
+                        }
                     }
                 } else if workspace.shared() {
                     workspace.prepare_python(
@@ -965,6 +978,8 @@ pub fn execute(
                 }
             }
             snapshot.verify(root, python_runtime.as_deref(), cancel)?;
+            #[cfg(test)]
+            crate::python_resources::asset_trial::capture(root, &snapshot, cancel)?;
         }
     }
     if let Some(env) = &e.python_environment {
