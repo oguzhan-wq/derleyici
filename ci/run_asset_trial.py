@@ -106,6 +106,29 @@ def parse(text):
     return rows
 
 
+def windows_gate(env, offline):
+    # Build the normal program from this exact checkout first. libtest is not
+    # the normal CLI, so current_exe() there cannot service a Windows job gate.
+    cmd = ['cargo','build','--release','--locked','--bin','tezgah','--message-format=json']
+    if offline:
+        cmd.append('--offline')
+    proc = subprocess.run(cmd,cwd=REPO,env=env,capture_output=True,timeout=180)
+    require(proc.returncode == 0, 'Could not build stock Windows gate')
+    outputs = []
+    for line in proc.stdout.splitlines():
+        row = json.loads(line)
+        target = row.get('target',{})
+        if (row.get('reason') == 'compiler-artifact' and target.get('name') == 'tezgah'
+                and target.get('kind') == ['bin'] and Path(target['src_path']).resolve() == REPO/'src/main.rs'
+                and row.get('executable')):
+            outputs.append(Path(row['executable']))
+    require(len(outputs) == 1, 'Expected a single stock Windows gate')
+    gate = outputs[0]
+    require(gate.is_absolute() and gate.is_file() and not gate.is_symlink()
+            and gate.name == 'tezgah.exe', 'Invalid stock Windows gate')
+    return str(gate)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--report', type=Path, required=True)
@@ -120,7 +143,7 @@ def main():
         name, expected = line.partition(';')[0].strip().split('==')
         require(md.version(name)==expected, f'Missing pinned {name}')
     env = {k:v for k,v in os.environ.items() if k.upper() not in
-           ('PYTHONPATH','PYTHONHOME','PYTHONOPTIMIZE','PYINSTALLER_ZLIB_COMPRESSION_LEVEL')}
+           ('PYTHONPATH','PYTHONHOME','PYTHONOPTIMIZE','PYINSTALLER_ZLIB_COMPRESSION_LEVEL','TZ_ASSET_TEST_GATE')}
     env.update(PATH=str(Path(sys.executable).parent)+os.pathsep+env['PATH'], PYTHONUTF8='1',
                PYTHONNOUSERSITE='1', PYTHONHASHSEED='0', PYTHONDONTWRITEBYTECODE='1', PYI_LOG_LEVEL='INFO')
     command=['cargo','test','--release','--locked','--bin','tezgah']
@@ -129,6 +152,8 @@ def main():
     command += [TEST,'--','--ignored','--exact','--nocapture','--test-threads=1']
     with tempfile.TemporaryDirectory(prefix='tz-ci-', dir=os.getenv('RUNNER_TEMP')) as work:
         env.update(PYINSTALLER_CONFIG_DIR=str(Path(work)/'pyi'), TEMP=work, TMP=work, TMPDIR=work)
+        if os.name == 'nt':
+            env['TZ_ASSET_TEST_GATE'] = windows_gate(env, args.offline)
         p=subprocess.run(command,cwd=REPO,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=840)
     text=p.stdout.decode('utf-8',errors='replace')
     if p.returncode:

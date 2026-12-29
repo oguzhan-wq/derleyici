@@ -1470,6 +1470,21 @@ mod win_tree {
     }
 
     pub fn gated_command(program: &Path) -> AppResult<Command> {
+        // libtest replaces main() and cannot run our Windows job trampoline.
+        // The disposable test driver pins the normal CLI built from this tree.
+        #[cfg(test)]
+        let mut command = {
+            let gate =
+                Path::new(option_env!("TZ_ASSET_TEST_GATE").ok_or("test: missing CLI gate")?);
+            if !gate.is_absolute()
+                || !gate.is_file()
+                || gate.file_name() != Some(OsStr::new("tezgah.exe"))
+            {
+                return Err("test: invalid CLI gate".into());
+            }
+            Command::new(gate)
+        };
+        #[cfg(not(test))]
         let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
         command.arg(TRAMPOLINE).arg(program);
         Ok(command)
