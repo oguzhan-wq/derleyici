@@ -1,0 +1,49 @@
+name: Tezgah 0.7.3 Python analiz profili
+on:
+  push:
+    branches: [deneme/073-python-analizi]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows-profile:
+    runs-on: windows-2022
+    timeout-minutes: 17
+    env:
+      PYTHONUTF8: '1'
+      PYTHONNOUSERSITE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: Tezgah-0.7.3-Windows-x64
+          path: setup
+          run-id: 52573828049
+          github-token: ${{ github.token }}
+      - name: Profile representative source and dependency edits using the installed CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $installer = (Get-Item 'setup/Tezgah-0.7.3-Kurulum-x64.exe').FullName
+          if ((Get-FileHash -LiteralPath $installer).Hash -ne '19f1914cc80aa9b742084dc1092287a15138cf6bf2cf05b187ee260b72aae220') { throw 'Wrong setup artifact.' }
+          $dest = Join-Path $env:RUNNER_TEMP 'Tezgah for Analysis Profiling'
+          $proc = Start-Process -FilePath $installer -ArgumentList "/S /D=$dest" -Wait -PassThru
+          if ($proc.ExitCode) { throw 'Could not install exact release.' }
+          python -m venv "$env:RUNNER_TEMP\prof"
+          $p = "$env:RUNNER_TEMP\prof\Scripts\python.exe"
+          & $p -m pip install --only-binary=:all: -r ci/python_fixture/requirements.txt
+          & $p -m pip check
+          & $p -u ci/profile_python_analysis.py --cli (Join-Path $dest 'tezgah.exe') --report analysis.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tezgah-0.7.3-Python-Analiz
+          path: analysis.json
+          if-no-files-found: error
+          retention-days: 30
