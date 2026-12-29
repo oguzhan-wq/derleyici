@@ -1,0 +1,34 @@
+name: Windows CMake uretici karsilastirmasi
+on:
+  push:
+    branches: [deneme/cmake-uretici-20261229]
+permissions:
+  contents: read
+jobs:
+  generators:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Build Tezgah CLI
+        shell: pwsh
+        run: |
+          cargo +stable build --locked --release --bin tezgah
+          if ($LASTEXITCODE) { throw 'CLI build failed.' }
+      - name: Compare MSBuild and Ninja with the same Microsoft compiler
+        shell: pwsh
+        run: ./ci/compare-generators.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-CMake-Ninja-MSBuild
+          path: generator-times.txt
+          if-no-files-found: error
+          retention-days: 30
