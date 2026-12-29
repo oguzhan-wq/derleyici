@@ -1,0 +1,52 @@
+name: Windows kurulum yukseltmesi
+on:
+  push:
+    branches: [deneme/kurulum-yukseltme]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  upgrade:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Tezgah-0.5.0-Windows-x64
+          path: former
+          run-id: 52558122841
+          github-token: ${{github.token}}
+      - uses: actions/download-artifact@v4
+        with:
+          name: Tezgah-0.7.2-Windows-x64
+          path: latest
+          run-id: 52562150493
+          github-token: ${{github.token}}
+      - name: Install existing release, upgrade and preserve user data
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $former = (Get-Item 'former/Tezgah-0.5.0-Kurulum-x64.exe').FullName
+          $latest = (Get-Item 'latest/Tezgah-0.7.2-Kurulum-x64.exe').FullName
+          if ((Get-FileHash $former).Hash -ne 'b1045d2a66ddb91b6f589cc91014dbd7acb29cd0b576dc4b1eb883ceb01e5eda') { throw 'Old installer digest differs.' }
+          if ((Get-FileHash $latest).Hash -ne 'e1384218c4c2d8c33286bcdb1d2cb9a02a6cf070db55186e90c67ef4a55c6fd7') { throw 'New installer digest differs.' }
+          $install = Join-Path $env:RUNNER_TEMP 'Tezgah Upgrade Check'
+          $key = 'HKCU:\Software\Tezgah'
+          if ((Test-Path -LiteralPath $install) -or (Test-Path -LiteralPath $key)) { throw 'Runner is not clean.' }
+          function Install-Checked([string]$setup, [string]$expected) {
+            $p = Start-Process -FilePath $setup -ArgumentList "/S /D=$install" -Wait -PassThru
+            if ($p.ExitCode) { throw "Installer failed: $($p.ExitCode)" }
+            $ver = & (Join-Path $install 'tezgah.exe') --version
+            if ($LASTEXITCODE -or !$ver.EndsWith($expected)) { throw "Wrong version: $ver" }
+          }
+          Install-Checked $former '0.5.0'
+          $file = Join-Path $install 'my-own-output.txt'
+          Set-Content -LiteralPath $file -Value 'keep-owner-content' -NoNewline
+          New-ItemProperty -LiteralPath $key -Name 'UpgradeCheck' -Value 'keep-settings' -PropertyType String | Out-Null
+          Install-Checked $latest '0.7.2'
+          if ((Get-Content -LiteralPath $file -Raw) -ne 'keep-owner-content' -or
+              (Get-ItemPropertyValue -LiteralPath $key -Name 'UpgradeCheck') -ne 'keep-settings') { throw 'Upgrade touched user data.' }
+          $p = Start-Process -FilePath (Join-Path $install 'Kaldir.exe') -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -or (Test-Path -LiteralPath (Join-Path $install 'tezgah.exe')) -or
+              (Get-Content -LiteralPath $file -Raw) -ne 'keep-owner-content') { throw 'Uninstall result differs.' }
+          'Upgraded 0.5.0 to 0.7.2; user output and settings survived.'
