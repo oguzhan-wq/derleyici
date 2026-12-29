@@ -1,0 +1,40 @@
+name: Buyuk Python tek EXE olcumu
+on:
+  push:
+    branches: [deneme/buyuk-python-olcumu-20261229]
+permissions:
+  contents: read
+jobs:
+  heavy:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Compile CLI and prepare scientific fixture
+        shell: pwsh
+        run: |
+          cargo +stable build --locked --release --bin tezgah
+          if ($LASTEXITCODE) { throw 'Build failed.' }
+          python -m venv "$env:RUNNER_TEMP\heavy-env"
+          if ($LASTEXITCODE) { throw 'Environment setup failed.' }
+          & "$env:RUNNER_TEMP\heavy-env\Scripts\python.exe" -m pip install --only-binary=:all: -r ci/python_fixture/requirements.txt -r ci/heavy_fixture/requirements.txt
+          if ($LASTEXITCODE) { throw 'Fixture installation failed.' }
+      - name: Package and execute all six scientific report EXEs
+        shell: pwsh
+        run: |
+          & "$env:RUNNER_TEMP\heavy-env\Scripts\python.exe" -u ci/benchmark_heavy_zip.py --cli target/release/tezgah.exe --report heavy-zip.json
+          if ($LASTEXITCODE) { throw 'Benchmark failed.' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Buyuk-Python-ZIP-karsilastirmasi
+          path: heavy-zip.json
+          if-no-files-found: error
+          retention-days: 30
