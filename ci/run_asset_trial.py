@@ -29,6 +29,31 @@ TRACE = re.compile(r'(\d+) INFO: checking (Analysis|PYZ|PKG|EXE)$')
 TEST = 'python_resources::asset_trial::exact_assets'
 
 
+def failure_summary(text):
+    """Only literal allowlisted labels + source line numbers, never raw lines."""
+    stage = 'compile'
+    codes = []
+    for line in text.splitlines():
+        phase = line.partition('TRIAL_BEGIN ')[2]
+        if phase in PHASES:
+            stage, codes = phase, []
+        rust = re.search(r'asset_trial\.rs:(\d{1,5}):(\d{1,4})',line)
+        if rust:
+            codes.append('asset_trial.rs:' + rust[1] + ':' + rust[2])
+        py = re.search(r'(verify_asset_trial|benchmark_python_windows|check_builds)\.py", line (\d{1,5})',line)
+        if py:
+            codes.append(py[1] + '.py:' + py[2])
+        for phrase in ('checking Analysis','checking PYZ','checking PKG','checking EXE',
+                       'Python veri doğrulama','"kind":"result"','assertion failed',
+                       'assertion `left == right` failed','trial checker failed','invalid or changed checkpoint',
+                       'ValueError:', 'TypeError:', 'KeyError:', 'FileNotFoundError:', 'PermissionError:',
+                       'OSError:', 'RuntimeError:', 'AttributeError:', 'ModuleNotFoundError:',
+                       'CalledProcessError:', 'TimeoutExpired:', 'BadZipFile:', 'UnicodeDecodeError:'):
+            if phrase in line:
+                codes.append(phrase)
+    return 'phase=' + stage + '; ' + ' > '.join(codes[-12:])
+
+
 def parse(text):
     seen, rows = [], []
     pending, canceled = None, False
@@ -107,8 +132,7 @@ def main():
         p=subprocess.run(command,cwd=REPO,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=840)
     text=p.stdout.decode('utf-8',errors='replace')
     if p.returncode:
-        phases=[line.partition('TRIAL_BEGIN ')[2] for line in text.splitlines() if 'TRIAL_BEGIN ' in line]
-        raise RuntimeError(f'Worker failed during {phases[-1] if phases else "compile"}; no report')
+        raise RuntimeError('Worker failed: ' + failure_summary(text) + '; no report')
     rows=parse(text)
     report=dict(system=platform.system(), python=platform.python_version(), pyinstaller=md.version('pyinstaller'),
                 diagnostic_only=True, actual_shipping_feature=False, cancellation_after_restore=True,
