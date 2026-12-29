@@ -90,6 +90,7 @@ struct Evidence {
     gradle_cached: bool,
     shared_zip: bool,
     python_environment: Option<String>,
+    python_dynamic_imports: bool,
 }
 
 fn invoke(
@@ -268,6 +269,10 @@ fn invoke_inner(
             }
         };
         if is_out && matches!(target, Target::Python { .. }) && step.python_probe() {
+            if line == "TEZGAH_DYNAMIC_IMPORTS" {
+                e.python_dynamic_imports = true;
+                continue;
+            }
             if let Some(id) = line
                 .strip_prefix("TEZGAH_ENV:")
                 .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -581,14 +586,24 @@ pub fn execute(
                     .python_environment
                     .as_deref()
                     .ok_or("Python ortamı doğrulanamadı; paketleme durduruldu.")?;
+                if e.python_dynamic_imports {
+                    r.say("log", "Python dış kaynak yolu veya düzenlenebilir paket algılandı. Ara dosyalar yeniden kullanılmayacak.");
+                }
                 if workspace.shared() {
-                    workspace.prepare_python(plan.mode, environment, cancel, r)?;
+                    workspace.prepare_python(
+                        plan.mode,
+                        environment,
+                        !e.python_dynamic_imports,
+                        cancel,
+                        r,
+                    )?;
                 } else {
                     folder_stamp = Some(crate::python_stamp::Stamp::prepare(
                         root,
                         plan.mode,
                         out,
                         environment,
+                        !e.python_dynamic_imports,
                         cancel,
                         r,
                     )?);
@@ -692,7 +707,7 @@ pub fn execute(
         if let Some(stamp) = folder_stamp {
             stamp.finish(root, env, cancel)?;
         } else {
-            workspace.finish_python(plan.mode, env, cancel)?;
+            workspace.finish_python(plan.mode, env, !e.python_dynamic_imports, cancel)?;
         }
     }
     if !e.cargo_fresh.is_empty() {

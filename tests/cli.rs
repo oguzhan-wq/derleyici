@@ -731,8 +731,22 @@ mod zip_import {
     }
 
     fn invoke(path: &Path, action: &str, flags: &[&str], ok: bool) -> Vec<Value> {
+        invoke_with_path(path, action, flags, ok, None)
+    }
+    fn invoke_with_path(
+        path: &Path,
+        action: &str,
+        flags: &[&str],
+        ok: bool,
+        external: Option<&Path>,
+    ) -> Vec<Value> {
         let base = path.parent().unwrap().join("Yerel");
-        let result = Command::new(env!("CARGO_BIN_EXE_tezgah"))
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_tezgah"));
+        cli.env_remove("PYTHONPATH");
+        if let Some(dir) = external {
+            cli.env("PYTHONPATH", dir);
+        }
+        let result = cli
             .args([action, "--json", "--project"])
             .arg(path)
             .env("XDG_CACHE_HOME", &base)
@@ -1035,13 +1049,14 @@ mod zip_import {
             )
         };
         let file = make("mesaj='A'\n");
-        let run = |mode: &str, expected: &str| {
+        let run = |mode: &str, expected: &str, external: Option<&Path>| {
             let zip_before = fs::read(&file).unwrap();
-            let rows = invoke(
+            let rows = invoke_with_path(
                 &file,
                 "build",
                 &["--trusted", "--reuse-zip", "--mode", mode],
                 true,
+                external,
             );
             assert_eq!(fs::read(&file).unwrap(), zip_before);
             assert!(rows.iter().any(|e| e["stage"] == "Python paketleme"));
@@ -1069,23 +1084,52 @@ mod zip_import {
             );
             (root(&rows), binary, rows)
         };
-        let (first, exe_a, _) = run("standard", "A");
+        let (first, exe_a, _) = run("standard", "A", None);
         let original = fs::read(&exe_a).unwrap();
-        let (again, exe_b, warm) = run("standard", "A");
+        let (again, exe_b, warm) = run("standard", "A", None);
         assert_eq!(first, again);
         assert_ne!(exe_a, exe_b);
         assert!(message(&warm, "ara dosyalar doğrulandı"));
         let toc = first.join(".tezgah/py-work/Kutu/Analysis-00.toc");
         assert!(toc.is_file());
         fs::write(&toc, "corrupt").unwrap();
-        let (_, _, recovered) = run("standard", "A");
+        let (_, _, recovered) = run("standard", "A", None);
         assert!(message(&recovered, "Eski ara dosyalar ayrıldı"));
-        let (quick, _, _) = run("quick", "A");
+        let (quick, _, _) = run("quick", "A", None);
         assert_eq!(quick, first);
         assert!(first.join(".tezgah/py-work-quick").is_dir());
         make("mesaj='B'\n");
-        let (next, _, _) = run("standard", "B");
+        let (next, _, _) = run("standard", "B", None);
         assert_ne!(next, first);
         assert_eq!(original, fs::read(exe_a).unwrap());
+
+        // An external helper may retain its path, size and mtime while its
+        // contents change. The same ZIP must no longer trust that work tree.
+        let external = p.0.join("Dış kaynak");
+        fs::create_dir(&external).unwrap();
+        let helper = external.join("tezgah_harici.py");
+        fs::write(&helper, "mesaj=10\n").unwrap();
+        let stamp = helper.metadata().unwrap().modified().unwrap();
+        make("from tezgah_harici import mesaj\n");
+        let (outside, _, cold) = run("standard", "10", Some(&external));
+        assert!(message(&cold, "Ara dosyalar yeniden kullanılmayacak"));
+        fs::write(&helper, "mesaj=20\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&helper)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        let (repeat, _, edited) = run("standard", "20", Some(&external));
+        assert_eq!(outside, repeat);
+        assert!(!message(&edited, "ara dosyalar doğrulandı"));
+        assert!(message(&edited, "Ara dosyalar yeniden kullanılmayacak"));
+        assert!(!repeat
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("standard")
+            .exists());
     }
 }

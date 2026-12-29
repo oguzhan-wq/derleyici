@@ -657,6 +657,7 @@ impl Workspace {
         &self,
         mode: crate::profile::Mode,
         environment: &str,
+        allow_reuse: bool,
         cancel: &CancelToken,
         r: Reporter,
     ) -> BuildResult<()> {
@@ -667,11 +668,20 @@ impl Workspace {
         check_generated(&cache)?;
         let dirs = py_dirs(mode);
         let receipt = state.folder.join(mode.id());
+        // Dynamic import roots can change without changing ZIP bytes, package
+        // versions or mtimes. Retain verified extraction, never their backend state.
+        let previous = meta(&receipt)?;
+        if previous.as_ref().is_some_and(|m| !m.is_file()) {
+            return Err(BAD_CACHE.into());
+        }
+        if !allow_reuse && previous.is_some() {
+            fs::remove_file(&receipt).map_err(|e| err(BAD_CACHE, e))?;
+        }
         if !dirs.iter().any(|d| cache.join(d).exists()) {
             return Ok(());
         }
-        let digest = work_digest(&cache, dirs, environment, cancel)?;
-        if meta(&receipt)?.is_some_and(|m| m.is_file() && m.len() == 32) {
+        if allow_reuse && previous.is_some_and(|m| m.len() == 32) {
+            let digest = work_digest(&cache, dirs, environment, cancel)?;
             let mut previous = [0u8; 32];
             fs::File::open(&receipt)
                 .and_then(|mut f| f.read_exact(&mut previous))
@@ -698,7 +708,10 @@ impl Workspace {
                 fs::rename(from, quarantine.join(dir)).map_err(|e| err(BAD_CACHE, e))?;
             }
         }
-        r.say("log","Python ortamı veya ara dosyalar değişti. Eski ara dosyalar ayrıldı; temiz paketleme yapılacak.");
+        r.say(
+            "log",
+            "Eski ara dosyalar ayrıldı; temiz paketleme yapılacak.",
+        );
         Ok(())
     }
 
@@ -708,6 +721,7 @@ impl Workspace {
         &self,
         mode: crate::profile::Mode,
         environment: &str,
+        allow_reuse: bool,
         cancel: &CancelToken,
     ) -> BuildResult<()> {
         let Some(state) = &self.shared else {
@@ -718,6 +732,9 @@ impl Workspace {
             || verify_sources(&state.folder.join("Uygulama"), &state.sources, cancel)? != self.root
         {
             return Err(BAD_SOURCE.into());
+        }
+        if !allow_reuse {
+            return Ok(());
         }
         let cache = self.root.join(".tezgah");
         let digest = work_digest(&cache, py_dirs(mode), environment, cancel)?;

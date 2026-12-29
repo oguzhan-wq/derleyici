@@ -82,19 +82,45 @@ pub struct Step {
 }
 // Probe only during a trusted Python build, in the same interpreter/environment
 // PyInstaller will see. Don't report packages, sys.path or environment values.
-const PYTHON_PROBE: &str = r#"import hashlib, sys, os, importlib.metadata as md
+const PYTHON_PROBE: &str = r#"import hashlib, sys, os, json, site, importlib.metadata as md
 h=hashlib.sha256()
 def add(x):
     h.update(repr(x).encode('utf-8','surrogatepass'))
     h.update(bytes(1))
 add((sys.version,sys.executable,sys.prefix,sys.base_prefix,sys.path))
 add([(k,os.getenv(k)) for k in ('PATH','PYTHONHOME','PYTHONPATH','VIRTUAL_ENV','PYTHONOPTIMIZE','PYTHONHASHSEED','SOURCE_DATE_EPOCH')])
+# A stable package version is not evidence of unchanged editable source.
+# Also detect external search roots added to sys.path by .pth files.
+def real(p):
+    return os.path.normcase(os.path.realpath(p))
+prefixes=[real(p) for p in (sys.prefix, sys.exec_prefix, sys.base_prefix,
+                            sys.base_exec_prefix, site.getusersitepackages()) if p]
+dynamic=bool(os.getenv('PYTHONPATH'))
+for path in sys.path:
+    if not path or dynamic:
+        continue
+    p=real(path)
+    if not any(p==base or p.startswith(base+os.sep) for base in prefixes):
+        dynamic=True
+    elif os.path.isdir(p):
+        with os.scandir(p) as entries:
+            dynamic=any(e.name.lower().endswith('.egg-link') or
+                        e.name.lower().startswith('__editable__.') for e in entries)
 packages=[]
 for d in md.distributions():
     info=d.metadata
     packages.append((info.get('Name') or '',info.get('Version') or '',str(d.locate_file(''))))
+    if not dynamic:
+        try:
+            url=d.read_text('direct_url.json')
+            if url and json.loads(url).get('dir_info',{}).get('editable'):
+                dynamic=True
+        except (TypeError, ValueError, AttributeError, OSError):
+            dynamic=True
 for pkg in sorted(packages):
     add(pkg)
+if dynamic:
+    print('TEZGAH_DYNAMIC_IMPORTS')
 print('TEZGAH_ENV:'+h.hexdigest())"#;
 impl Step {
     pub fn python_probe(&self) -> bool {
@@ -663,4 +689,61 @@ pub fn make(
         steps,
         target,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn python_probe_disables_reuse_for_external_search_roots() {
+    // Only a transient, self-authored distribution; the user's environment
+    // and site-packages must neither be read for this test nor modified.
+    let Some(py) = tool("python").or_else(|| tool("python3")) else {
+        return;
+    };
+    let test = r#"import contextlib, io, os, site, sys, pathlib, tempfile
+if sys.version_info < (3,8):
+    sys.exit(0)
+def dynamic():
+    output=io.StringIO()
+    with contextlib.redirect_stdout(output):
+        exec(sys.argv[1], {})
+    lines=output.getvalue().splitlines()
+    assert lines[-1].startswith('TEZGAH_ENV:')
+    return 'TEZGAH_DYNAMIC_IMPORTS' in lines
+
+with tempfile.TemporaryDirectory() as temp:
+    base=pathlib.Path(temp)
+    packages=base/'env'
+    info=packages/'fixture-1.dist-info'
+    info.mkdir(parents=True)
+    (info/'METADATA').write_text('Name: fixture\nVersion: 1\n')
+    sys.prefix=str(packages)
+    sys.path.append(str(packages))
+    assert not dynamic(), 'clean environment'
+    url=info/'direct_url.json'
+    url.write_text('{"dir_info":{"editable":true}}')
+    assert dynamic(), 'editable install'
+    url.write_text('{"dir_info":{"editable":false}}')
+    assert not dynamic(), 'ordinary install'
+    link=packages/'fixture.egg-link'
+    link.write_text('../fixture')
+    assert dynamic(), 'legacy editable install'
+    link.unlink()
+    os.environ['PYTHONPATH']='.'
+    assert dynamic(), 'nonempty PYTHONPATH'
+    del os.environ['PYTHONPATH']
+    (base/'fixture').mkdir()
+    (packages/'example.pth').write_text('../fixture\n')
+    site.addsitedir(str(packages))
+    assert dynamic(), 'external path from .pth'
+"#;
+    let result = std::process::Command::new(py)
+        .args(["-I", "-S", "-B", "-c", test, PYTHON_PROBE])
+        .env_remove("PYTHONPATH")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
 }

@@ -177,6 +177,7 @@ pub struct Stamp {
     work: PathBuf,
     spec: PathBuf,
     marker: PathBuf,
+    allow_reuse: bool,
 }
 
 impl Stamp {
@@ -201,6 +202,7 @@ impl Stamp {
         mode: Mode,
         output: &Path,
         environment: &str,
+        allow_reuse: bool,
         cancel: &CancelToken,
         r: Reporter,
     ) -> BuildResult<Self> {
@@ -237,8 +239,13 @@ impl Stamp {
             work,
             spec,
             marker,
+            allow_reuse,
         };
-        let reusable = if has_work && has_spec && previous.as_ref().is_some_and(|m| m.len() == 64) {
+        let reusable = if allow_reuse
+            && has_work
+            && has_spec
+            && previous.as_ref().is_some_and(|m| m.len() == 64)
+        {
             let mut bytes = [0; 64];
             fs::File::open(&state.marker)
                 .and_then(|mut f| f.read_exact(&mut bytes))
@@ -292,6 +299,9 @@ impl Stamp {
         if !inspect(&self.spec)?.is_some_and(|m| m.is_file()) {
             return Err(BAD_CACHE.into());
         }
+        if !self.allow_reuse {
+            return Ok(());
+        }
         let receipt = self.receipt(&root.join(".tezgah"), environment, cancel)?;
         cancel.checkpoint()?;
         let mut marker = fs::File::create_new(&self.marker).map_err(problem)?;
@@ -330,6 +340,7 @@ mod tests {
                 Mode::Standard,
                 Path::new(&name),
                 env,
+                true,
                 &self.1,
                 Reporter { json: false },
             )
