@@ -46,8 +46,22 @@ fn classify(name: &str) -> Kind {
     match name {
         "dist" | "dist-quick" => Kind::Outputs,
         "ccache" => Kind::CompilerCache,
-        "cmake" | "cmake-quick" | "cmake-ccache" | "cmake-ccache-quick" | "py-work"
-        | "py-work-quick" | "spec" | "spec-quick" => Kind::Work,
+        "cmake"
+        | "cmake-quick"
+        | "cmake-ccache"
+        | "cmake-ccache-quick"
+        | "cmake-debug"
+        | "cmake-ccache-debug"
+        | "cmake-ninja"
+        | "cmake-ninja-debug"
+        | "cmake-ninja-ccache"
+        | "cmake-ninja-ccache-debug"
+        | "cargo-batch"
+        | "cargo-quick"
+        | "py-work"
+        | "py-work-quick"
+        | "spec"
+        | "spec-quick" => Kind::Work,
         n if n.starts_with("eski-python-") || n.starts_with("eski-") => Kind::PriorWork,
         _ => Kind::Other,
     }

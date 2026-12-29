@@ -1,0 +1,25 @@
+name: Istege bagli Ninja
+on:
+  push:
+    branches: [deneme/istege-bagli-ninja]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compile candidate CLI
+        shell: pwsh
+        run: cargo +stable build --locked --release --bin tezgah
+      - name: Check independent default, Ninja Release and Ninja Debug builds
+        shell: pwsh
+        run: ./ci/check-cmake-ninja.ps1

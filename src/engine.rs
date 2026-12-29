@@ -1109,12 +1109,17 @@ mod cmake {
             return Err("Hızlı CMake derlemesi için Debug çıktı yolu ayrı derleme dizini içinde olmalı. Projede sabit bir ortak çıktı yolu varsa standart modu kullanın.".into());
         }
         if configuration == "Release"
-            && [".tezgah/cmake-debug", ".tezgah/cmake-ccache-debug"]
-                .iter()
-                .any(|p| {
-                    let dir = root.join(p);
-                    artifact.starts_with(&dir) || real.starts_with(&dir)
-                })
+            && [
+                ".tezgah/cmake-debug",
+                ".tezgah/cmake-ccache-debug",
+                ".tezgah/cmake-ninja-debug",
+                ".tezgah/cmake-ninja-ccache-debug",
+            ]
+            .iter()
+            .any(|p| {
+                let dir = root.join(p);
+                artifact.starts_with(&dir) || real.starts_with(&dir)
+            })
         {
             return Err("Release hedefi hızlı denemenin çıktı dizinini kullanamaz.".into());
         }

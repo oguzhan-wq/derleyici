@@ -40,6 +40,8 @@ Yalnızca dağıtılmasını istediğin dosyaları açıkça yaz. Anahtarlar, gi
 
 Rust uygulamasında `bin`, Cargo’daki uygulama hedefinin adıdır. CMake için `profile` değeri `cmake`; birden çok uygulama varsa `bin` değeri CMake `add_executable` hedefinin adıdır. Verilen `OUTPUT_NAME` ile hedef adını karıştırmayın.
 
+CMake projesi destekliyorsa `tezgah.json` içine `"cmake_generator": "ninja"` ekleyebilirsin. Ninja ve uygun C/C++ derleyicisi daha önce kurulmuş ve çalıştığın oturumun PATH ayarında olmalıdır. Windows'ta MSVC kullanıyorsan Tezgâh'ı x64 Visual Studio geliştirici ortamından başlat. Bu seçim varsayılanı değiştirmez ve mevcut CMake önbelleğine yazmaz: Ninja, Hızlı Deneme ve ccache birleşimleri ayrı yerel çalışma alanları kullanır. Süre ve bellek kazancı projeye bağlıdır.
+
 ## Go
 
 ```json

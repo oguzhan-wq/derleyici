@@ -21,6 +21,7 @@ struct Config {
     outputs: Vec<String>,
     python_data: Vec<python_resources::DataSpec>,
     python_hidden_imports: Vec<String>,
+    cmake_generator: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,6 +343,9 @@ pub fn make(
     if reuse_zip && profile != "python" {
         return Err("--reuse-zip yalnızca Python ZIP dosyaları ile kullanılabilir.".into());
     }
+    if c.cmake_generator.is_some() && profile != "cmake" {
+        return Err("cmake_generator yalnızca CMake profilinde kullanılabilir.".into());
+    }
     if ccache && profile != "cmake" {
         return Err("--compiler-cache ccache yalnızca CMake profilinde destekleniyor.".into());
     }
@@ -453,11 +457,30 @@ pub fn make(
                 identifier(name)?;
             }
             let cmake = pick_tool(&["cmake"]);
-            let build_dir = match (quick, ccache) {
-                (false, false) => ".tezgah/cmake",
-                (false, true) => ".tezgah/cmake-ccache",
-                (true, false) => ".tezgah/cmake-debug",
-                (true, true) => ".tezgah/cmake-ccache-debug",
+            let ninja = match c.cmake_generator.as_deref() {
+                None => None,
+                Some("ninja") => {
+                    let exe = tool("ninja").ok_or(
+                        "Ninja PATH üzerinde bulunamadı. Ninja'yı kurun veya cmake_generator ayarını kaldırın.",
+                    )?;
+                    let location = exe
+                        .to_str()
+                        .map(|s| s.replace('\\', "/"))
+                        .filter(|s| !s.contains([';', '\n', '\r']))
+                        .ok_or("Ninja yolu CMake araç ayarına uygun değil.")?;
+                    Some(location)
+                }
+                Some(_) => return Err("cmake_generator için yalnızca ninja destekleniyor.".into()),
+            };
+            let build_dir = match (ninja.is_some(), quick, ccache) {
+                (false, false, false) => ".tezgah/cmake",
+                (false, false, true) => ".tezgah/cmake-ccache",
+                (false, true, false) => ".tezgah/cmake-debug",
+                (false, true, true) => ".tezgah/cmake-ccache-debug",
+                (true, false, false) => ".tezgah/cmake-ninja",
+                (true, false, true) => ".tezgah/cmake-ninja-ccache",
+                (true, true, false) => ".tezgah/cmake-ninja-debug",
+                (true, true, true) => ".tezgah/cmake-ninja-ccache-debug",
             };
             let configuration = if quick { "Debug" } else { "Release" };
             let mut configure = Step::new(
@@ -470,6 +493,13 @@ pub fn make(
                     &format!("-DCMAKE_BUILD_TYPE={configuration}"),
                 ],
             );
+            if let Some(location) = ninja {
+                configure.args.extend([
+                    "-G".to_owned(),
+                    "Ninja".to_owned(),
+                    format!("-DCMAKE_MAKE_PROGRAM:FILEPATH={location}"),
+                ]);
+            }
             if ccache {
                 let exe=tool("ccache").ok_or("ccache PATH üzerinde bulunamadı. Kurulu ccache kullanın veya bu seçeneği kaldırın.")?;
                 let value = exe
