@@ -1,0 +1,34 @@
+# Tezgâh 0.1.0
+
+Tezgâh, proje türünü algılayan yerel bir derleme ve paketleme yöneticisidir. Kendi derleyicilerini icat etmez; yerelde kurulu araçları çalıştırır. Proje içeriğini sunucuya yüklemez. Derleme aracı kendi bağımlılıklarını indirmeye çalışabilir.
+
+1. Kurulumdan sonra Başlat menüsünden **Tezgâh**’ı aç.
+2. Kaynak klasörünü veya ZIP dosyasını pencereye bırak.
+3. **Otomatik** profilde **Derle**’yi seç. Gerekirse araç denetiminden eksik olanı öğren.
+4. Başarılı derlemede çıktı yolu gösterilir. Hatada asıl araç çıktısı korunur.
+
+## Destek
+
+| Proje | Derleme aracı | Çıktı |
+|---|---|---|
+| Rust uygulaması | Cargo, proje araç zinciri | Windows’ta EXE |
+| Python uygulaması | Python + o Python ortamında PyInstaller | Windows’ta EXE |
+| JavaScript CLI | Node ≥25.5 ve gerektiğinde yerel esbuild | Windows’ta Node SEA EXE |
+| Android uygulaması | Projenin Gradle Wrapper’ı, JDK, Android SDK | APK (varsayılan debug) |
+| Başka araç | `tezgah.json` içinde komut, argümanlar ve çıktı yolları | Projeye göre |
+
+APK üretmek, herhangi bir masaüstü projesini Android’e taşımak değildir. Python ve Node masaüstü projelerinin Android’e derlenebilmesi için Android’e uygun proje yapısı veya özel paketleyici gerekir. Geçersiz kaynak sessizce değiştirilmez ve başarısız iş başarılı sayılmaz. İmzalı dağıtım için ilgili platformun imzalama süreci ayrıca gerekir.
+
+**Yalnız güvendiğin projeyi derle.** Build adımı proje betiklerini çalıştırabilir. ZIP açılımı ayrı bir kullanıcı dizininde gerçekleşir; kaynak ZIP’e yazılmaz. Orijinal kaynak klasörü seçildiğinde Cargo/Gradle gibi araçlar o projenin normal çıktı ve önbellek dosyalarını oluşturur.
+
+## Komut satırı
+
+```text
+tezgah doctor
+tezgah plan --project "C:\Projeler\Ornek" --profile auto
+tezgah build --project "C:\Projeler\Ornek" --profile auto --trusted
+```
+
+`--trusted` yalnız kaynağı ve proje betiklerini tanıdığında kullan. Ayrıntılı ayarlar için kaynak paketindeki örneklere bak.
+
+İlk derleme, bağımlılıkları indirmesi veya yerel önbelleği doldurması gerektiğinde daha uzun sürebilir. Hız proje, araç zinciri, disk ve önceki derlemelere bağlıdır.

@@ -1,0 +1,10 @@
+/target/
+/teslim/
+.tezgah/
+__pycache__/
+.gradle/
+build/
+local.properties
+*.exe
+*.apk
+*.aab

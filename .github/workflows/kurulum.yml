@@ -1,0 +1,113 @@
+name: Tezgah kurulum paketi
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+      - name: Tests and Rust EXEs
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust kurulumu başarısız.' }
+          cargo +stable test --locked
+          if ($LASTEXITCODE) { throw 'Testler başarısız.' }
+          cargo +stable build --release --locked --bins
+          if ($LASTEXITCODE) { throw 'Rust derlemesi başarısız.' }
+          python -m pip install 'PyInstaller>=6.12,<7'
+          if ($LASTEXITCODE) { throw 'PyInstaller kurulmadı.' }
+      - name: Run real Windows fixture outputs
+        shell: pwsh
+        run: ./ci/windows-smoke.ps1
+      - name: Build and run setup
+        shell: pwsh
+        run: |
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'
+          if (!(Test-Path -LiteralPath $nsis)) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE) { throw 'NSIS bulunamadı.' }
+          }
+          if (!(Test-Path -LiteralPath $nsis)) {
+            $nsis = (Get-Command makensis.exe -ErrorAction Stop).Source
+          }
+          $bin = (Resolve-Path target/release).Path
+          $out = Join-Path $PWD 'teslim'
+          New-Item -ItemType Directory $out | Out-Null
+          $setup = Join-Path $out 'Tezgah-0.1.0-Kurulum-x64.exe'
+          Push-Location installer
+          try {
+            & $nsis "/DBIN_DIR=$bin" "/DOUT_FILE=$setup" Tezgah.nsi
+            if ($LASTEXITCODE -or !(Test-Path -LiteralPath $setup)) { throw 'NSIS bitmedi.' }
+          } finally { Pop-Location }
+          $installDir = Join-Path $env:RUNNER_TEMP 'TezgahKurulumDeneme'
+          $p = Start-Process -FilePath $setup -ArgumentList "/S /D=$installDir" -Wait -PassThru
+          if ($p.ExitCode -or !(Test-Path "$installDir\tezgah-masa.exe") -or !(Test-Path "$installDir\tezgah.exe")) {
+            throw 'Windows kurulum denemesi başarısız.'
+          }
+          foreach ($name in @('tezgah.exe','tezgah-masa.exe')) {
+            if ((Get-FileHash "$installDir\$name").Hash -ne (Get-FileHash "$bin\$name").Hash) {
+              throw "Kurulum dosyası değişmiş: $name"
+            }
+          }
+          & "$installDir\tezgah.exe" doctor
+          if ($LASTEXITCODE) { throw 'Kurulumdan gelen CLI başlamadı.' }
+          $gui = Start-Process -FilePath "$installDir\tezgah-masa.exe" -PassThru
+          try {
+            Start-Sleep -Seconds 3
+            if ($gui.HasExited) { throw 'Masaüstü uygulaması açılışta kapandı.' }
+          } finally { if (!$gui.HasExited) { Stop-Process -Id $gui.Id } }
+          ("{0}  *{1}" -f (Get-FileHash $setup).Hash.ToLowerInvariant(), (Split-Path $setup -Leaf)) |
+            Set-Content -Encoding ascii (Join-Path $out 'SHA256SUMS.txt')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tezgah-0.1.0-Windows-x64
+          path: teslim/
+          if-no-files-found: error
+          retention-days: 30
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build a real APK through Tezgah
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --release --bin tezgah
+          stage="$(mktemp -d)"
+          cp -R ornekler/android-merhaba/. "$stage/"
+          (cd "$stage"; gradle wrapper --gradle-version 8.9)
+          target/release/tezgah build --project "$stage" --profile android --trusted --json | tee "$RUNNER_TEMP/tezgah-apk.jsonl"
+          python3 - "$RUNNER_TEMP/tezgah-apk.jsonl" <<'PY'
+          import json, sys, zipfile
+          row = json.loads(open(sys.argv[1], encoding="utf-8").read().splitlines()[-1])
+          assert row["kind"] == "result" and row["outputs"]
+          with zipfile.ZipFile(row["outputs"][0]) as apk:
+              assert {"AndroidManifest.xml","classes.dex"} <= set(apk.namelist())
+              assert apk.testzip() is None
+          print("Fresh, structurally valid APK:", row["outputs"][0])
+          PY

@@ -1,0 +1,451 @@
+use crate::{native_path, tool, AppResult};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct Config {
+    profile: Option<String>,
+    name: Option<String>,
+    entry: Option<String>,
+    bin: Option<String>,
+    module: Option<String>,
+    variant: Option<String>,
+    command: Option<String>,
+    args: Vec<String>,
+    outputs: Vec<String>,
+}
+
+pub enum Target {
+    Cargo,
+    Python {
+        out: PathBuf,
+    },
+    Sea {
+        out: PathBuf,
+        main: PathBuf,
+        config: PathBuf,
+    },
+    Android {
+        dir: PathBuf,
+        task: String,
+    },
+    Custom(Vec<PathBuf>),
+}
+pub struct Step {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+impl Step {
+    fn new(program: impl Into<PathBuf>, args: &[&str]) -> Self {
+        Self {
+            program: program.into(),
+            args: args.iter().map(|x| x.to_string()).collect(),
+        }
+    }
+}
+pub struct Plan {
+    pub label: &'static str,
+    pub steps: Vec<Step>,
+    pub target: Target,
+}
+
+pub fn relative(s: &str) -> AppResult<PathBuf> {
+    let path = PathBuf::from(s);
+    if s.is_empty()
+        || s.contains(':')
+        || s.chars().any(char::is_control)
+        || !path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        || s.split(['\\', '/']).any(|p| p == "..")
+    {
+        return Err(format!(
+            "Yol proje klasörüne göre olmalı ve '..' içermemeli: {s}"
+        ));
+    }
+    Ok(path)
+}
+pub fn contained(root: &Path, p: &Path) -> AppResult<PathBuf> {
+    let real = native_path(
+        p.canonicalize()
+            .map_err(|e| format!("{}: {e}", p.display()))?,
+    );
+    if !real.starts_with(root) {
+        return Err(format!("Proje dışına giden bağlantı: {}", p.display()));
+    }
+    Ok(real)
+}
+fn identifier(name: &str) -> AppResult<&str> {
+    if name.is_empty()
+        || name.starts_with(['-', '.'])
+        || name.ends_with('.')
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(format!(
+            "Geçersiz ad: {name}. Harf, rakam, nokta, alt çizgi veya tire kullanın."
+        ));
+    }
+    let base = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if ["CON", "PRN", "AUX", "NUL"].contains(&base.as_str())
+        || ((base.starts_with("LPT") || base.starts_with("COM"))
+            && base.len() == 4
+            && base.as_bytes()[3].is_ascii_digit())
+    {
+        return Err("Windows için ayrılmış bir dosya adı seçtiniz.".into());
+    }
+    Ok(name)
+}
+fn read_config<T: serde::de::DeserializeOwned>(root: &Path, name: &str) -> AppResult<T> {
+    let path = contained(root, &root.join(name))?;
+    if !path.is_file() || fs::metadata(&path).map_err(|e| e.to_string())?.len() > 4 * 1024 * 1024 {
+        return Err(format!("{name} geçersiz veya çok büyük."));
+    }
+    let data = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    serde_json::from_str(data.trim_start_matches('\u{feff}')).map_err(|e| format!("{name}: {e}"))
+}
+fn select(root: &Path, c: &Config, requested: &str) -> AppResult<String> {
+    if requested != "auto" {
+        return Ok(requested.to_owned());
+    }
+    if let Some(ref x) = c.profile {
+        if x != "auto" {
+            return Ok(x.clone());
+        }
+    }
+    if c.command.is_some() {
+        return Ok("custom".into());
+    }
+    let mut choices = Vec::new();
+    for (p, signals) in [
+        ("rust", &["Cargo.toml"][..]),
+        ("python", &["main.py", "app.py", "pyproject.toml"][..]),
+        ("node", &["package.json", "index.js", "index.cjs"][..]),
+        (
+            "android",
+            &[
+                "gradlew.bat",
+                "gradlew",
+                "settings.gradle",
+                "settings.gradle.kts",
+            ][..],
+        ),
+    ] {
+        if signals.iter().any(|n| root.join(n).is_file()) {
+            choices.push(p);
+        }
+    }
+    if choices.is_empty() {
+        if let Some(s) = &c.entry {
+            if s.ends_with(".py") {
+                return Ok("python".into());
+            }
+            if s.ends_with(".js") || s.ends_with(".cjs") {
+                return Ok("node".into());
+            }
+        }
+        if single_py(root).is_some() {
+            return Ok("python".into());
+        }
+    }
+    match choices.as_slice() {
+        [] => Err("Proje türü tanınmadı. Kaynak kökünü seçin veya tezgah.json ekleyin.".into()),
+        [p] => Ok(p.to_string()),
+        _ => Err(format!(
+            "Birden fazla proje bulundu: {}. Tek bir profil seçin.",
+            choices.join(", ")
+        )),
+    }
+}
+fn single_py(root: &Path) -> Option<String> {
+    let mut items = fs::read_dir(root).ok()?.flatten().filter(|x| {
+        x.path().extension().and_then(|s| s.to_str()) == Some("py") && x.path().is_file()
+    });
+    let first = items.next()?.file_name().into_string().ok()?;
+    items.next().is_none().then_some(first)
+}
+
+fn entry(root: &Path, s: &str) -> AppResult<PathBuf> {
+    let p = root.join(relative(s)?);
+    if !p.is_file() {
+        return Err(format!(
+            "Giriş dosyası yok: {s}. tezgah.json içinde entry ayarlayın."
+        ));
+    }
+    contained(root, &p)
+}
+fn pick_tool(names: &[&str]) -> PathBuf {
+    names
+        .iter()
+        .find_map(|n| tool(n))
+        .unwrap_or_else(|| PathBuf::from(names[0]))
+}
+pub fn make(root: &Path, requested: &str) -> AppResult<Plan> {
+    let c: Config = if root.join("tezgah.json").exists() {
+        read_config(root, "tezgah.json")?
+    } else {
+        Config::default()
+    };
+    let profile = select(root, &c, requested)?;
+    let mut steps = vec![];
+    let id = format!(
+        "{}-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        std::process::id()
+    );
+    let dir = root.join(".tezgah").join("dist").join(id);
+    let output = || -> AppResult<PathBuf> {
+        let fallback = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| identifier(s).is_ok())
+            .unwrap_or("Uygulama");
+        Ok(dir.join(format!(
+            "{}{}",
+            identifier(c.name.as_deref().unwrap_or(fallback))?,
+            std::env::consts::EXE_SUFFIX
+        )))
+    };
+    let (label, target) = match profile.as_str() {
+        "rust" => {
+            if !root.join("Cargo.toml").is_file() {
+                return Err("Cargo.toml bulunamadı.".into());
+            }
+            let mut s = Step::new(
+                pick_tool(&["cargo"]),
+                &[
+                    "build",
+                    "--release",
+                    "--message-format=json-render-diagnostics",
+                ],
+            );
+            if let Some(name) = &c.bin {
+                s.args
+                    .extend(["--bin".into(), identifier(name)?.to_owned()]);
+            }
+            if root.join("Cargo.lock").is_file() {
+                s.args.push("--locked".into())
+            }
+            steps.push(s);
+            ("Rust / Cargo • release", Target::Cargo)
+        }
+        "python" => {
+            let file = c
+                .entry
+                .clone()
+                .or_else(|| {
+                    ["main.py", "app.py"]
+                        .iter()
+                        .find(|n| root.join(n).is_file())
+                        .map(|n| n.to_string())
+                })
+                .or_else(|| single_py(root))
+                .ok_or("Python giriş dosyası belirsiz. tezgah.json içinde entry ayarlayın.")?;
+            let src = entry(root, &file)?;
+            if !file.ends_with(".py") {
+                return Err("Python için .py dosyası seçin.".into());
+            }
+            let out = output()?;
+            let local = root.join(if cfg!(windows) {
+                ".venv/Scripts/python.exe"
+            } else {
+                ".venv/bin/python"
+            });
+            let py = if local.is_file() {
+                local
+            } else if cfg!(windows) {
+                pick_tool(&["python", "python3", "py"])
+            } else {
+                pick_tool(&["python3", "python"])
+            };
+            let mut s = Step::new(&py, &[]);
+            if py.file_stem().and_then(|s| s.to_str()) == Some("py") {
+                s.args.push("-3".into())
+            }
+            // Parse bytes in isolated mode: no entry-module imports, side effects or .pyc files.
+            let mut preflight = Step::new(&py, &[]);
+            preflight.args.clone_from(&s.args);
+            preflight.args.extend([
+                "-I", "-S", "-c",
+                "import sys, pathlib; p = pathlib.Path(sys.argv[1]); compile(p.read_bytes(), str(p), 'exec')",
+                &src.to_string_lossy()
+            ].map(str::to_owned));
+            steps.push(preflight);
+            let name = out.file_name().unwrap().to_string_lossy();
+            let name = name
+                .strip_suffix(std::env::consts::EXE_SUFFIX)
+                .unwrap_or(&name);
+            s.args.extend(
+                [
+                    "-m",
+                    "PyInstaller",
+                    "--onefile",
+                    "--noconfirm",
+                    "--noupx",
+                    "--distpath",
+                    &dir.to_string_lossy(),
+                    "--workpath",
+                    ".tezgah/py-work",
+                    "--specpath",
+                    ".tezgah/spec",
+                    "--name",
+                    name,
+                    &src.to_string_lossy(),
+                ]
+                .map(str::to_owned),
+            );
+            steps.push(s);
+            ("Python / PyInstaller • tek dosya", Target::Python { out })
+        }
+        "node" => {
+            let pkg: Value = if root.join("package.json").is_file() {
+                read_config(root, "package.json")?
+            } else {
+                Value::Null
+            };
+            let file = c
+                .entry
+                .as_deref()
+                .or_else(|| pkg["main"].as_str())
+                .unwrap_or(if root.join("index.js").is_file() {
+                    "index.js"
+                } else {
+                    "index.cjs"
+                });
+            let src = entry(root, file)?;
+            let out = output()?;
+            let node = pick_tool(&["node"]);
+            let esbuild = root.join("node_modules/esbuild/bin/esbuild");
+            let main = if esbuild.is_file() {
+                let bundle = dir.join("bundle.cjs");
+                let mut s = Step::new(&node, &[&esbuild.to_string_lossy()]);
+                if !cfg!(windows) {
+                    // On Unix the esbuild installer may replace the JS launcher with a native binary.
+                    use std::io::Read;
+                    let mut sig = [0; 2];
+                    if fs::File::open(&esbuild)
+                        .and_then(|mut f| f.read_exact(&mut sig))
+                        .is_ok()
+                        && sig != *b"#!"
+                    {
+                        s = Step::new(esbuild, &[])
+                    }
+                }
+                s.args.extend([
+                    src.display().to_string(),
+                    "--bundle".into(),
+                    "--platform=node".into(),
+                    "--format=cjs".into(),
+                    format!("--outfile={}", bundle.display()),
+                ]);
+                steps.push(s);
+                bundle
+            } else {
+                if (pkg["dependencies"]
+                    .as_object()
+                    .is_some_and(|x| !x.is_empty())
+                    && c.entry.is_none())
+                    || !(file.ends_with(".cjs") || file.ends_with(".js") && pkg["type"] != "module")
+                {
+                    return Err("Bu Node projesinde yerel esbuild gerekli. Alternatif: tek dosyalık CommonJS paketini tezgah.json içindeki entry ile seçin.".into());
+                }
+                src
+            };
+            steps.push(Step::new(&node, &["--check", &main.to_string_lossy()]));
+            let config = dir.join("sea.json");
+            steps.push(Step::new(node, &["--build-sea", &config.to_string_lossy()]));
+            (
+                "Node.js / SEA • Node 25.5+",
+                Target::Sea { out, main, config },
+            )
+        }
+        "android" => {
+            let module = identifier(c.module.as_deref().unwrap_or("app"))?;
+            let variant = c.variant.as_deref().unwrap_or("debug");
+            let title = match variant {
+                "debug" => "Debug",
+                "release" => "Release",
+                _ => return Err("Android variant: debug veya release.".into()),
+            };
+            let wrapper = if cfg!(windows) {
+                "gradlew.bat"
+            } else {
+                "gradlew"
+            };
+            let file = entry(root, wrapper)?;
+            let task = format!(":{module}:assemble{title}");
+            let mut s = if cfg!(windows) {
+                Step::new(file, &[])
+            } else {
+                Step::new(pick_tool(&["sh"]), &["./gradlew"])
+            };
+            s.args.extend([
+                task.clone(),
+                "--build-cache".into(),
+                "--console=plain".into(),
+            ]);
+            steps.push(s);
+            let dir = root.join(module).join("build/outputs/apk").join(variant);
+            ("Android / Gradle • APK", Target::Android { dir, task })
+        }
+        "custom" => {
+            let command = c
+                .command
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or("tezgah.json içinde command gerekli.")?;
+            let p = Path::new(command);
+            let program = if p.is_absolute() {
+                p.to_owned()
+            } else if p.components().count() > 1 {
+                entry(root, command)?
+            } else {
+                p.to_owned()
+            };
+            let ext = program
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(ext.as_str(), "bat" | "cmd") {
+                return Err(
+                    "Özel komut doğrudan çalıştırılabilen bir program olmalı (.bat/.cmd değil)."
+                        .into(),
+                );
+            }
+            if c.outputs.is_empty() {
+                return Err("tezgah.json içinde en az bir outputs yolu gerekli.".into());
+            }
+            let outputs = c
+                .outputs
+                .iter()
+                .map(|s| relative(s).map(|f| root.join(f)))
+                .collect::<AppResult<Vec<_>>>()?;
+            steps.push(Step {
+                program,
+                args: c.args,
+            });
+            ("Özel / tezgah.json", Target::Custom(outputs))
+        }
+        _ => return Err(format!("Bilinmeyen profil: {profile}")),
+    };
+    Ok(Plan {
+        label,
+        steps,
+        target,
+    })
+}
