@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/python-compression.yml'
       - 'ci/benchmark_python_compression.py'
+      - 'ci/check_python_compression_cache.py'
       - 'ci/python_fixture/**'
       - 'src/profile.rs'
       - 'src/engine.rs'
@@ -42,6 +43,11 @@ jobs:
         run: |
           & "$env:RUNNER_TEMP\compression-env\Scripts\python.exe" -u ci/benchmark_python_compression.py --cli target/release/tezgah.exe --rounds 2 --report python-compression.json
           if ($LASTEXITCODE) { throw 'Python Windows EXE ölçümü başarısız.' }
+      - name: Verify compression switching in one folder and a shared ZIP
+        shell: pwsh
+        run: |
+          & "$env:RUNNER_TEMP\compression-env\Scripts\python.exe" -u ci/check_python_compression_cache.py --cli target/release/tezgah.exe
+          if ($LASTEXITCODE) { throw 'Python çalışma alanı geçişi doğrulanamadı.' }
       - uses: actions/upload-artifact@v4
         with:
           name: Tezgah-Python-Sikistirma-Olcumu

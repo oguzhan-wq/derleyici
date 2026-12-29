@@ -2732,7 +2732,7 @@ mod gui {
                     h,
                     "BUTTON",
                     FAST_PYTHON,
-                    "Hızlı sı&kıştırma (EXE büyüyebilir)",
+                    "Hızlı sıkıştır&ma (EXE büyüyebilir)",
                     0x3,
                     4,
                 );
