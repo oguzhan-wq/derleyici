@@ -53,9 +53,12 @@ struct Identity {
     created: Option<SystemTime>,
     #[cfg(unix)]
     unix: (u64, u64),
+    #[cfg(windows)]
+    windows: (u64, [u8; 16]),
     regular_file: bool,
 }
 impl Identity {
+    #[cfg(not(windows))]
     fn of(meta: &fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
@@ -65,6 +68,114 @@ impl Identity {
             unix: (meta.dev(), meta.ino()),
             regular_file: meta.is_file(),
         }
+    }
+
+    #[cfg(windows)]
+    fn of_handle(file: &File, meta: &fs::Metadata) -> AppResult<Self> {
+        if !plain(meta) {
+            return Err(PATH_ERROR.into());
+        }
+        Ok(Self {
+            created: meta.created().ok(),
+            windows: win_id::query(file)?,
+            regular_file: meta.is_file(),
+        })
+    }
+}
+
+#[cfg(windows)]
+mod win_id {
+    use crate::AppResult;
+    use std::{
+        ffi::c_void,
+        fs::{File, OpenOptions},
+        io,
+        os::windows::{
+            fs::OpenOptionsExt,
+            io::{AsRawHandle, RawHandle},
+        },
+        path::Path,
+    };
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ID_INFO_CLASS: i32 = 18;
+
+    #[repr(C)]
+    struct FileIdInfo {
+        volume_serial: u64,
+        identifier: [u8; 16],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: RawHandle,
+            class: i32,
+            info: *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    pub fn open(path: &Path, content: bool) -> AppResult<File> {
+        OpenOptions::new()
+            .access_mode(if content {
+                GENERIC_READ
+            } else {
+                FILE_READ_ATTRIBUTES
+            })
+            .share_mode(FILE_SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .map_err(|e| format!("Windows kuyruk yolu güvenli biçimde açılamadı: {e}"))
+    }
+
+    pub fn query(file: &File) -> AppResult<(u64, [u8; 16])> {
+        let mut info = FileIdInfo {
+            volume_serial: 0,
+            identifier: [0; 16],
+        };
+        // SAFETY: live borrowed handle, Win32 FILE_ID_INFO layout and size.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FILE_ID_INFO_CLASS,
+                (&mut info as *mut FileIdInfo).cast(),
+                std::mem::size_of::<FileIdInfo>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "Windows dosya kimliği doğrulanamadı. Yerel NTFS/ReFS dizini seçin: {}",
+                io::Error::last_os_error(),
+            ));
+        }
+        if info.volume_serial == 0 || info.identifier == [0; 16] {
+            return Err(
+                "Windows geçerli disk/dosya kimliği vermedi. Yerel NTFS/ReFS dizini seçin.".into(),
+            );
+        }
+        Ok((info.volume_serial, info.identifier))
+    }
+}
+
+fn checked_identity(path: &Path, meta: &fs::Metadata) -> AppResult<Identity> {
+    #[cfg(windows)]
+    {
+        let handle = win_id::open(path, false)?;
+        let opened = handle.metadata().map_err(|_| PATH_ERROR)?;
+        if opened.is_file() != meta.is_file() || opened.created().ok() != meta.created().ok() {
+            return Err(PATH_ERROR.into());
+        }
+        Identity::of_handle(&handle, &opened)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(Identity::of(meta))
     }
 }
 
@@ -130,7 +241,8 @@ fn resolve(base: &Path, relative: &Path) -> AppResult<(PathBuf, Identity)> {
     {
         return Err(PATH_ERROR.into());
     }
-    Ok((real, Identity::of(&metadata)))
+    let identity = checked_identity(&real, &metadata)?;
+    Ok((real, identity))
 }
 
 fn load(path: &Path) -> AppResult<(PathBuf, Vec<Project>)> {
@@ -138,13 +250,33 @@ fn load(path: &Path) -> AppResult<(PathBuf, Vec<Project>)> {
     if !original.is_file() || !plain(&original) || original.len() > MAX_QUEUE_BYTES {
         return Err(QUEUE_ERROR.into());
     }
-    let path = native_path(path.canonicalize().map_err(|_| QUEUE_ERROR)?);
+    let requested = path;
+    let path = native_path(requested.canonicalize().map_err(|_| QUEUE_ERROR)?);
     if !native_local(&path) {
         return Err("Kuyruk uzak ağ yolunda olamaz. Yerel bir dosya seçin.".into());
     }
+    #[cfg(windows)]
+    let f = win_id::open(requested, true)?;
+    #[cfg(not(windows))]
     let f = File::open(&path).map_err(|_| QUEUE_ERROR)?;
     let actual = f.metadata().map_err(|_| QUEUE_ERROR)?;
-    if !actual.is_file() || !plain(&actual) || Identity::of(&actual) != Identity::of(&original) {
+    if !actual.is_file() || !plain(&actual) || actual.len() > MAX_QUEUE_BYTES {
+        return Err(QUEUE_ERROR.into());
+    }
+    #[cfg(windows)]
+    {
+        // The same handle supplies the original identity and the queue bytes.
+        // Confirm that the resolved anchor really names that file.
+        let canonical_metadata = path.symlink_metadata().map_err(|_| QUEUE_ERROR)?;
+        if !canonical_metadata.is_file()
+            || !plain(&canonical_metadata)
+            || Identity::of_handle(&f, &actual)? != checked_identity(&path, &canonical_metadata)?
+        {
+            return Err(QUEUE_ERROR.into());
+        }
+    }
+    #[cfg(not(windows))]
+    if Identity::of(&actual) != Identity::of(&original) {
         return Err(QUEUE_ERROR.into());
     }
     let mut bytes = Vec::new();
@@ -185,7 +317,11 @@ fn load(path: &Path) -> AppResult<(PathBuf, Vec<Project>)> {
             } else {
                 canonical.to_owned()
             };
-            if !seen.insert(key) {
+            if !seen.insert(key)
+                || projects
+                    .iter()
+                    .any(|entry: &Project| entry.identity == identity)
+            {
                 return Err("Aynı proje birden fazla kez kuyruğa alınamaz.".into());
             }
             Ok(Project {

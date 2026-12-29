@@ -3,6 +3,8 @@
 Klasörü veya bu klasörden oluşturduğun ZIP’i Tezgâh’a bırak. Kodlar küçük ve bağımlılıksızdır; teşhis ve ilk paketleme denemesi içindir.
 
 - `rust-merhaba`: Cargo projesi.
+- `go-merhaba`: Yerel Go araç zinciriyle tek EXE örneği.
+- `sirali-derleme.json`: Rust, CMake ve Go örnekleri için [kuyruk](../docs/SIRALI-DERLEME.md).
 - `python-merhaba`: Python ve PyInstaller gerekir.
 - `node-merhaba`: Node 25.5 veya üzeri SEA destekleyen Node sürümü gerekir.
 - `ozel-derleme`: İzin verildiğinde `rustc` komutunu, ayrı argümanlarla doğrudan çalıştırır.

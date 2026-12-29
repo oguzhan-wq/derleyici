@@ -49,7 +49,7 @@ def check(tool):
             require(path.is_relative_to(queue / (name + " proje")), "Unexpected output location")
             isolated = work / (name + " isolated")
             isolated.mkdir()
-            verify_executable(shutil.copyfile(path, isolated / ("program" + EXE)))
+            verify_executable(shutil.copy2(path, isolated / ("program" + EXE)))
         print(f"Serial Go + Python standalone outputs ran successfully; queue {rows[-1]['elapsed_ms']} ms.")
 
 

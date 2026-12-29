@@ -89,7 +89,7 @@ fn source_file(name: &str) -> bool {
         && (name.ends_with(".txt") || name.ends_with(".in")))
         || matches!(
             name.rsplit_once('.').map(|(_, ext)| ext),
-            Some("py" | "pyw" | "pyi" | "pyx" | "pxd" | "pyd" | "so" | "pyz" | "spec")
+            Some("py" | "pyw" | "pyi" | "pyx" | "pxd" | "pyd" | "pyc" | "so" | "pyz" | "spec")
         )
 }
 
@@ -398,6 +398,22 @@ mod tests {
             assert_ne!(folder.hash(), original);
             fs::remove_file(path).unwrap();
         }
+    }
+
+    #[test]
+    fn standalone_bytecode_changes_invalidate_but_generated_bytecode_is_ignored() {
+        let folder = Folder::new();
+        let original = folder.hash();
+        let generated = folder.0.join("__pycache__/helper.cpython-312.pyc");
+        fs::create_dir(generated.parent().unwrap()).unwrap();
+        fs::write(&generated, b"bytecode1").unwrap();
+        assert_eq!(folder.hash(), original);
+        let standalone = folder.0.join("library.pyc");
+        fs::write(&standalone, b"bytecode1").unwrap();
+        let with_bytecode = folder.hash();
+        assert_ne!(with_bytecode, original);
+        fs::write(&standalone, b"bytecode2").unwrap();
+        assert_ne!(folder.hash(), with_bytecode);
     }
 
     #[test]

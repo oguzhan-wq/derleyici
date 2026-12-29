@@ -18,3 +18,13 @@
 | Android debug APK (Ubuntu) | 5,643 sn | 0,726 sn |
 
 [0.1.1 GitHub Actions kaydı](https://github.com/oguzhan-wq/derleyici/actions/runs/52544120381). Sonuç çalıştırma veya APK imza kontrolü süreye dahil değil. Node örneğinin ikinci ölçümü ilkinden daha uzundu; önbelleğin her araçta fayda sağladığı varsayılmıyor.
+
+## Aynı Python ZIP'inin tekrarı
+
+[Windows ölçümünde](https://github.com/oguzhan-wq/derleyici/actions/runs/52556196931) küçük örneğin ikinci tek-EXE paketlemesi 9,32 → 0,72 saniyeydi. NumPy, pandas ve Matplotlib kullanan ~48 MB'lık EXE örneğinde [38,32 → 1,38 saniye](https://github.com/oguzhan-wq/derleyici/actions/runs/52559192964) ölçüldü. Bu ikinci deneyde ZIP değiştiğinde paketleme 37,79 saniyeydi. İki testte EXE'ler bağımsız dizinlerde çalıştırıldı.
+
+Bu hızlanma yalnızca **aynı arşivin** opt-in tekrarına aittir. İlk derleme, değişen ZIP, kaynak kapsaması doğrulanamayan dış bağımlılıklar ve ayrıca bildirilen `python_data` dosyalarının taze paketlenmesi için bu süreyi beklemeyin.
+
+## C++ işçi sayısı
+
+[97 kaynaklı Windows ölçümünde](https://github.com/oguzhan-wq/derleyici/actions/runs/52558768366) 1, 2 ve 4 işçiyle temiz derleme medyanları 36,14; 21,87 ve 21,80 saniyeydi. Bu örnekte 2 işçi 4'e yakın performans verdi. Sıralı derleme, çoklu projeleri aynı anda çalıştırmaz; tek projedeki işçi sınırı yine ilgili derleme aracına aittir.

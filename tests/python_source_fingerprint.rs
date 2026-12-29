@@ -145,3 +145,106 @@ fn python_external_same_timestamp_real_packages() {
         .unwrap();
     run("20");
 }
+
+#[test]
+#[ignore = "requires Python 3 with PyInstaller 6 on PATH"]
+fn python_sourceless_bytecode_same_timestamp_real_packages() {
+    let temp = Temp(env::temp_dir().join(format!("tz-py-bytecode-{}", std::process::id())));
+    fs::create_dir(&temp.0).unwrap();
+    let root = temp.0.join("KodPaket");
+    fs::create_dir(&root).unwrap();
+    fs::write(
+        root.join("main.py"),
+        "from kutuphane import VALUE\nprint(VALUE)\n",
+    )
+    .unwrap();
+    // The source used to compile the fixture is outside the selected project.
+    // ModuleGraph must collect the standalone .pyc, not an adjacent .py file.
+    let source = temp.0.join("compiler-only.py");
+    let bytecode = root.join("kutuphane.pyc");
+    let compile = |value: u8| {
+        fs::write(&source, format!("VALUE = {value}\n")).unwrap();
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let output = Command::new(python)
+            .args([
+                "-E",
+                "-c",
+                "import py_compile as p, sys; p.compile(sys.argv[1], sys.argv[2], \
+                dfile='kutuphane.py', doraise=True, \
+                invalidation_mode=p.PycInvalidationMode.CHECKED_HASH)",
+            ])
+            .arg(&source)
+            .arg(&bytecode)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let verify = |exe: &PathBuf, value: &str| {
+        let output = Command::new(exe)
+            .current_dir(&temp.0)
+            .env_remove("PYTHONPATH")
+            .env_remove("PYTHONHOME")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), value);
+    };
+    let build = |expected: &str, expected_log: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_tezgah"))
+            .args([
+                "build",
+                "--trusted",
+                "--json",
+                "--mode",
+                "quick",
+                "--project",
+            ])
+            .arg(&root)
+            .env_remove("PYTHONHOME")
+            .env_remove("PYTHONPATH")
+            .env("PYINSTALLER_CONFIG_DIR", temp.0.join("pyi"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success(), "{stdout}");
+        let result: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+        assert_eq!(result["kind"], "result");
+        let exe = PathBuf::from(result["outputs"][0].as_str().unwrap())
+            .join(format!("KodPaket{}", env::consts::EXE_SUFFIX));
+        verify(&exe, expected);
+        assert!(stdout.contains(expected_log), "{stdout}");
+        println!("standalone pyc: {expected} ({} ms)", result["elapsed_ms"]);
+        exe
+    };
+
+    compile(10);
+    let original = fs::read(&bytecode).unwrap();
+    let metadata = bytecode.metadata().unwrap();
+    let modified = metadata.modified().unwrap();
+    let previous = build("10", "Python ortamı");
+    let warm = build("10", "ara dosyalar yeniden kullanılabilir");
+    compile(20);
+    fs::File::options()
+        .write(true)
+        .open(&bytecode)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let new = bytecode.metadata().unwrap();
+    assert_eq!(new.len(), metadata.len());
+    assert_eq!(new.modified().unwrap(), modified);
+    assert_ne!(fs::read(&bytecode).unwrap(), original);
+    assert!(!root.join("kutuphane.py").exists());
+    let edited = build("20", "Eski ara dosyalar ayrıldı");
+    assert_ne!(warm, edited);
+    assert_ne!(previous, edited);
+    verify(&previous, "10");
+}
