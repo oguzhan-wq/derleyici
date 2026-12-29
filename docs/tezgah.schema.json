@@ -4,9 +4,9 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
-    "profile": {"enum": ["rust", "python", "node", "android", "cmake", "custom"]},
+    "profile": {"enum": ["rust", "python", "node", "android", "cmake", "go", "custom"]},
     "name": {"type": "string", "minLength": 1},
-    "entry": {"type": "string", "minLength": 1, "description": "Proje köküne göre Python veya JavaScript giriş dosyası."},
+    "entry": {"type": "string", "minLength": 1, "description": "Proje köküne göre Python veya JavaScript giriş dosyası; Go için komut klasörü."},
     "bin": {"type": "string", "minLength": 1, "description": "Cargo bin veya CMake uygulama hedefinin adı."},
     "module": {"type": "string", "minLength": 1, "default": "app"},
     "variant": {"enum": ["debug", "release"], "default": "debug"},

@@ -1,4 +1,4 @@
-# Tezgâh 0.4.0
+# Tezgâh 0.5.0
 
 Tezgâh, proje türünü algılayan yerel bir derleme ve paketleme yöneticisidir. Kendi derleyicilerini icat etmez; yerelde kurulu araçları çalıştırır. Proje içeriğini sunucuya yüklemez. Derleme aracı kendi bağımlılıklarını indirmeye çalışabilir.
 
@@ -16,6 +16,7 @@ Tezgâh, proje türünü algılayan yerel bir derleme ve paketleme yöneticisidi
 | Python uygulaması | Python + o Python ortamında PyInstaller | Windows’ta EXE |
 | JavaScript CLI | Node ≥25.5 ve gerektiğinde yerel esbuild | Windows’ta Node SEA EXE |
 | C/C++ uygulaması | CMake + uygun C/C++ araç zinciri | Windows’ta EXE |
+| Go uygulaması | Go araç zinciri ve go.mod | Windows’ta EXE |
 | Android uygulaması | Projenin Gradle Wrapper’ı, JDK, Android SDK | APK (varsayılan debug) |
 | Başka araç | `tezgah.json` içinde komut, argümanlar ve çıktı yolları | Projeye göre |
 
@@ -34,7 +35,17 @@ Ayrıntılı süre raporunu **Raporu kopyala** ile sen alırsın. Rapor kaynak y
 - Rust ve CMake: Ayrı debug çıktısı. Derleme genellikle daha kısa, çalışan uygulama daha yavaş veya daha büyük olabilir.
 - Python: Çalıştırılabilir dosya, gerekli kitaplıklarıyla bir klasöre yazılır. Tek EXE gerekiyorsa Standart seç.
 - Android: Yalnız debug; proje zaten debug ise hız farkı vaat edilmez.
-- Node ve özel tarif: Hızlı Deneme desteklenmez.
+- Node, Go ve özel tarif: Hızlı Deneme desteklenmez.
+
+## Yerel disk durumu
+
+`tezgah cache --project "C:/Projeler/Ornek"` yalnız proje içindeki çalışma, derleyici önbelleği ve yayımlanan çıktı boyutlarını okur. Dosya içeriklerini değiştirmez veya silmez, proje kodu çalıştırmaz ve sistem geneli önbelleklerine bakmaz. Çok büyük bir dizinde ölçüm kısmi olarak işaretlenebilir.
+
+## Dosyayı çalıştırmadan doğrulama
+
+`tezgah verify --file "C:/Indirilenler/Uygulama.exe" --sha256 BEKLENEN_OZET`
+
+EXE veya APK dosyasının temel yapısı ve sağlanan SHA-256 değeri kontrol edilir. Özet vermezsen mevcut özet hesaplanır. Dosya çalıştırılmaz. Bu kontrol dijital imza doğrulaması veya güvenlik taraması değildir.
 
 ## Komut satırı
 

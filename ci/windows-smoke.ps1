@@ -4,7 +4,7 @@ $PSNativeCommandUseErrorActionPreference = $false
 if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
     throw 'Bu kurulum denemesi yalnızca GitHub tarafından barındırılan geçici Windows makinesinde çalışır.'
 }
-$version = '0.4.0'
+$version = '0.5.0'
 $bin = (Resolve-Path 'target/release').Path
 $out = Join-Path $PWD 'teslim'
 $setup = Join-Path $out "Tezgah-$version-Kurulum-x64.exe"
@@ -63,6 +63,12 @@ $reported = & "$installDir\tezgah.exe" --version
 if ($LASTEXITCODE -or $reported -notlike "* $version") { throw 'Kurulan sürüm yanlış.' }
 & "$installDir\tezgah.exe" doctor
 if ($LASTEXITCODE) { throw 'Kurulumdan gelen CLI başlamadı.' }
+$expectedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash
+$artifact = & "$installDir\tezgah.exe" verify --file $setup --sha256 $expectedHash --json | ConvertFrom-Json
+if ($LASTEXITCODE -or !$artifact.expected_matched -or $artifact.signature_checked) {
+    throw 'Gerçek Windows kurulum dosyasının yapısı ve SHA-256 değeri doğrulanamadı.'
+}
+
 $env:PYTHONUTF8 = '1'
 python -u ci/check_gui_windows.py "$installDir\tezgah-masa.exe"
 if ($LASTEXITCODE) { throw 'Native Win32 pencere ve plan geçişi doğrulanmadı.' }

@@ -19,8 +19,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '26'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: false
       - name: Tests and Rust EXEs
         shell: pwsh
+        env:
+          TEZGAH_REQUIRE_GO: '1'
         run: |
           rustup toolchain install stable --profile minimal
           if ($LASTEXITCODE) { throw 'Rust kurulumu başarısız.' }
@@ -39,6 +45,11 @@ jobs:
         env:
           PYTHONUTF8: '1'
         run: python -u ci/check_builds.py
+      - name: Build, edit and execute native Go EXEs
+        shell: pwsh
+        env:
+          PYTHONUTF8: '1'
+        run: python -u ci/check_go.py target/release/tezgah.exe
       - name: Cancel a running build through the release EXE
         shell: pwsh
         env:
@@ -54,7 +65,7 @@ jobs:
         run: ./ci/windows-smoke.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: Tezgah-0.4.0-Windows-x64
+          name: Tezgah-0.5.0-Windows-x64
           path: teslim/
           if-no-files-found: error
           retention-days: 30
@@ -82,6 +93,7 @@ jobs:
           cp -R ornekler/android-merhaba/. "$stage/"
           (cd "$stage"; gradle wrapper --gradle-version 8.9)
           python3 -u ci/check_builds.py --android "$stage"
+          target/release/tezgah verify --file "$stage/app/build/outputs/apk/debug/app-debug.apk" --json
 
   linux-performance:
     runs-on: ubuntu-24.04

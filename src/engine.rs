@@ -132,6 +132,7 @@ fn step_stage(step: &Step, target: &Target) -> &'static str {
         }
         Target::CMake { .. } => "CMake derleme",
         Target::Cargo { .. } => "Cargo derleme",
+        Target::Go { .. } => "Go derleme",
         Target::Python { .. } if step.args.iter().any(|s| s == "-I") => "Python sözdizimi",
         Target::Python { .. } if step.python_probe() => "Python ortamı",
         Target::Python { .. } => "Python paketleme",
@@ -179,6 +180,9 @@ fn invoke_inner(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Target::Go { workers, .. } = target {
+        crate::golang::configure(&mut command, workers)?;
+    }
     if matches!(target, Target::Android { .. }) && cancel.enabled() {
         // Do not reuse an unrelated Gradle daemon outside the owned process tree.
         command.arg("--no-daemon");
@@ -221,6 +225,9 @@ fn invoke_inner(
         }
     }
     let mut child = command.spawn().map_err(|er| {
+        if er.kind() == std::io::ErrorKind::NotFound && matches!(target,Target::Go{..}){
+            return "Go bulunamadı. Go 1.18+ kurulumu ve PATH ayarını kontrol edin.".to_owned();
+        }
         if er.kind() == std::io::ErrorKind::NotFound && matches!(target, Target::CMake { .. }) {
             return "CMake bulunamadı. CMake 3.15+ ve bir C/C++ derleyicisi kurun, PATH ayarını kontrol edin.".to_owned();
         }
@@ -357,6 +364,7 @@ fn invoke_inner(
     cancel.checkpoint()?;
     if !exit.success() {
         let hint = match target {
+            Target::Go {..} => "Go 1.18+ ve seçilen dizinde package main ile func main() gerekli. go.mod, bağımlılıklar ve gerekirse tezgah.json içindeki entry yolunu kontrol edin.",
             Target::CMake {..} if step.args.first().is_some_and(|a|a=="-S") => {
                 "CMake yapılandırması başarısız. CMakeLists.txt, C/C++ araç zinciri ve üretici ayarını kontrol edin."
             }
@@ -510,10 +518,21 @@ pub fn execute(
 ) -> BuildResult<Vec<PathBuf>> {
     cancel.checkpoint()?;
     let root = &workspace.root;
+    if matches!(plan.target, Target::Go { .. }) {
+        crate::golang::check_cache(root)?;
+        if !plan.steps.first().is_some_and(|s| s.program.is_absolute()) {
+            return Err("Go bulunamadı. Go 1.18+ kurulumu ve PATH ayarını kontrol edin.".into());
+        }
+    }
     // Lock through output validation: two overlapping builds must not certify each other's files.
     let _guard = build_lock(root)?;
+    let mut go_snapshot = None;
     let mut before = std::collections::HashMap::new();
     match &plan.target {
+        Target::Go { out, manifest, .. } => {
+            make_job_dir(root, out.parent().ok_or("Go çıktı klasörü bulunamadı.")?)?;
+            go_snapshot = Some(crate::golang::Snapshot::stage(root, manifest, cancel)?);
+        }
         Target::Custom(outputs) => {
             for file in outputs {
                 before.insert(file.clone(), stamp(file));
@@ -618,13 +637,26 @@ pub fn execute(
         Target::Cargo { .. } => e.bins.into_iter().collect::<Vec<_>>(),
         Target::Android { dir, .. } => apks(root, dir)?,
         Target::Custom(files) => files.clone(),
-        Target::Python { out, .. } | Target::Sea { out, .. } => vec![out.clone()],
+        Target::Go { out, .. } | Target::Python { out, .. } | Target::Sea { out, .. } => {
+            vec![out.clone()]
+        }
     };
+    if let Some(snapshot) = go_snapshot {
+        snapshot.verify(cancel)?;
+    }
     if outputs.is_empty() {
         return Err("Araç tamamlandı fakat çalıştırılabilir çıktı bildirmedi. Kütüphane yerine uygulama hedefi seçin.".into());
     }
     for p in &outputs {
         match &plan.target {
+            Target::Go { .. } => {
+                let meta = p.symlink_metadata().map_err(|_| {
+                    "Go, çalıştırılabilir bir dosya üretmedi. Seçilen dizin bir main paketi olmalı."
+                })?;
+                if !meta.is_file() || !crate::archive::plain(&meta) || contained(root, p)? != *p {
+                    return Err("Geçersiz Go çıktısı.".into());
+                }
+            }
             Target::Cargo { quick_dir: None } => {}
             Target::Cargo {
                 quick_dir: Some(dir),

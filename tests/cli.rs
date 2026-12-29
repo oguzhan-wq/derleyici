@@ -717,7 +717,7 @@ mod zip_import {
 
     // Every test owns a separate local cache. No user or machine settings are
     // changed and no installed application's real cache is touched.
-    fn archive(p: &Project, files: &[(&str, &str)]) -> PathBuf {
+    pub(super) fn archive(p: &Project, files: &[(&str, &str)]) -> PathBuf {
         let path = p.0.join("Şehir kalıbı.zip");
         let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
         let options =
@@ -730,7 +730,7 @@ mod zip_import {
         path
     }
 
-    fn invoke(path: &Path, action: &str, flags: &[&str], ok: bool) -> Vec<Value> {
+    pub(super) fn invoke(path: &Path, action: &str, flags: &[&str], ok: bool) -> Vec<Value> {
         invoke_with_path(path, action, flags, ok, None)
     }
     fn invoke_with_path(
@@ -1131,5 +1131,209 @@ mod zip_import {
             .unwrap()
             .join("standard")
             .exists());
+    }
+}
+
+mod go_projects {
+    use super::*;
+    const MODULE: &str = "module example.com/tezgah/kutu\n\ngo 1.18\n";
+    const MAIN: &str = "package main\nimport \"fmt\"\nfunc main(){fmt.Println(sonuc)}\n";
+
+    #[test]
+    fn go_plan_is_passive_standard_and_single_package() {
+        let p = Project::new();
+        p.file("go.mod", MODULE);
+        p.file("main.go", MAIN);
+        let plan = p.run("plan", &["--jobs", "3"], true);
+        let messages = plan
+            .iter()
+            .filter_map(|v| v["message"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "Go / go build",
+            r#""-p", "3""#,
+            "-buildmode=exe",
+            "-trimpath",
+            "-modfile",
+            "-buildvcs=false",
+        ] {
+            assert!(messages.contains(expected), "{messages}");
+        }
+        p.run("build", &[], false);
+        p.run("plan", &["--mode", "quick"], false);
+        p.run("plan", &["--compiler-cache", "ccache"], false);
+        assert!(!p.0.join(".tezgah").exists());
+        assert!(!p.0.join("go.sum").exists());
+        p.file("package.json", "{}");
+        p.run("plan", &[], false);
+        p.run("plan", &["--profile", "go"], true);
+    }
+
+    #[test]
+    fn go_entry_is_a_contained_package_not_a_file_flag_or_pattern() {
+        let p = Project::new();
+        p.file("go.mod", MODULE);
+        fs::create_dir_all(p.0.join("cmd/arac")).unwrap();
+        p.file("cmd/arac/main.go", MAIN);
+        p.file("only_test.go", "package main");
+        p.run("plan", &[], false);
+        for entry in [
+            "",
+            "..",
+            "../cmd",
+            "-x",
+            "cmd/...",
+            ".tezgah",
+            "cmd/arac/main.go",
+            "cmd\\..\\cmd",
+            "cmd/missing",
+            "./...",
+            "/tmp",
+        ] {
+            p.config(json!({"entry":entry}));
+            p.run("plan", &[], false);
+        }
+        p.config(json!({"entry":r"cmd\arac"}));
+        let plan = p.run("plan", &[], true);
+        assert!(plan.iter().any(|e| e["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("./cmd/arac"))));
+        p.file("cmd/arac/go.mod", MODULE);
+        p.run("plan", &[], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn go_rejects_linked_manifests_and_redirected_output_root() {
+        use std::os::unix::fs::symlink;
+        let p = Project::new();
+        let other = Project::new();
+        other.file("go.mod", MODULE);
+        p.file("main.go", MAIN);
+        symlink(other.0.join("go.mod"), p.0.join("go.mod")).unwrap();
+        p.run("plan", &[], false);
+        fs::remove_file(p.0.join("go.mod")).unwrap();
+        p.file("go.mod", MODULE);
+        symlink(&other.0, p.0.join(".tezgah")).unwrap();
+        p.run("build", &["--trusted"], false);
+        assert!(!other.0.join("build.lock").exists());
+        assert!(!other.0.join("dist").exists());
+    }
+
+    #[test]
+    fn go_real_packages() {
+        let installed = Command::new("go")
+            .arg("version")
+            .env("GOTOOLCHAIN", "local")
+            .env("GOWORK", "off")
+            .output()
+            .is_ok_and(|v| v.status.success() && v.stdout.starts_with(b"go version go"));
+        if !installed {
+            assert!(
+                env::var_os("TEZGAH_REQUIRE_GO").is_none(),
+                "Go toolchain missing"
+            );
+            eprintln!("Go 1.18+ not installed; skipping real Go fixture");
+            return;
+        }
+        let p = Project::new();
+        p.file("go.mod", MODULE);
+        p.file("go.sum", "");
+        p.file(
+            "go.work",
+            "This unrelated workspace is intentionally invalid.",
+        );
+        p.file("main.go", MAIN);
+        p.file("sonuc.go", "package main\nconst sonuc=10\n");
+        let mtime = p.0.join("sonuc.go").metadata().unwrap().modified().unwrap();
+        let run = |expected: &str| {
+            let call = Command::new(env!("CARGO_BIN_EXE_tezgah"))
+                .args(["build", "--trusted", "--json", "--jobs", "2", "--project"])
+                .arg(&p.0)
+                .env("GOPROXY", "off")
+                .env("GOOS", "plan9")
+                .env("GO111MODULE", "off")
+                .env("GOFLAGS", "-o=wrong")
+                .env("GOWORK", p.0.join("go.work"))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8(call.stdout).unwrap();
+            assert!(call.status.success(), "{stdout}");
+            let rows = stdout
+                .lines()
+                .map(|s| serde_json::from_str::<Value>(s).unwrap())
+                .collect::<Vec<_>>();
+            assert!(rows.iter().any(|e| e["stage"] == "Go derleme"));
+            let result = rows.last().unwrap();
+            assert_eq!(result["kind"], "result");
+            assert_eq!(result["mode"], "standard");
+            let binary = PathBuf::from(result["outputs"][0].as_str().unwrap());
+            assert_eq!(
+                fs::read_dir(binary.parent().unwrap()).unwrap().count(),
+                1,
+                "manifest copy leaked"
+            );
+            let output = Command::new(&binary).current_dir(&p.0).output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
+            assert!(!p.0.join("wrong").exists());
+            assert!(!p.0.join("go.work.sum").exists());
+            println!("Go {expected}: {} ms", result["elapsed_ms"]);
+            binary
+        };
+        let first = run("10");
+        let original = fs::read(&first).unwrap();
+        let second = run("10");
+        assert_ne!(first, second);
+        p.file("sonuc.go", "package main\nconst sonuc=20\n");
+        fs::File::options()
+            .write(true)
+            .open(p.0.join("sonuc.go"))
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        let edited = run("20");
+        assert_ne!(fs::read(edited).unwrap(), original);
+        assert_eq!(fs::read_to_string(p.0.join("go.mod")).unwrap(), MODULE);
+        assert!(fs::read(p.0.join("go.sum")).unwrap().is_empty());
+        p.file("main.go", "package bad");
+        p.file("sonuc.go", "package bad");
+        p.run("build", &["--trusted"], false);
+        p.file("main.go", "package main\nfunc main(\n");
+        p.run("build", &["--trusted"], false);
+        assert_eq!(fs::read(first).unwrap(), original);
+
+        // Local replacement paths still resolve relative to the real go.mod.
+        fs::create_dir_all(p.0.join("cmd/arac")).unwrap();
+        fs::create_dir(p.0.join("lib")).unwrap();
+        p.file("lib/go.mod", "module example.com/lib\n\ngo 1.18\n");
+        p.file("lib/lib.go", "package lib\nconst Answer=30\n");
+        p.file("cmd/arac/main.go","package main\nimport(\"fmt\";\"example.com/lib\")\nfunc main(){fmt.Println(lib.Answer)}\n");
+        p.config(json!({"entry":"cmd/arac","name":"Hesap"}));
+        let local =
+            format!("{MODULE}\nrequire example.com/lib v0.0.0\nreplace example.com/lib => ./lib\n");
+        p.file("go.mod", &local);
+        fs::remove_file(p.0.join("go.sum")).unwrap();
+        let sub = run("30");
+        assert_eq!(sub.file_stem().unwrap(), "Hesap");
+        assert_eq!(fs::read_to_string(p.0.join("go.mod")).unwrap(), local);
+        assert!(!p.0.join("go.sum").exists());
+
+        let zip = zip_import::archive(
+            &p,
+            &[
+                ("Paket/go.mod", MODULE),
+                ("Paket/main.go", MAIN),
+                ("Paket/sonuc.go", "package main\nconst sonuc=40\n"),
+            ],
+        );
+        let data = fs::read(&zip).unwrap();
+        let rows = zip_import::invoke(&zip, "build", &["--trusted", "--jobs", "2"], true);
+        let path = rows.last().unwrap()["outputs"][0].as_str().unwrap();
+        let result = Command::new(path).current_dir(&p.0).output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), "40");
+        assert_eq!(fs::read(&zip).unwrap(), data);
     }
 }

@@ -20,6 +20,14 @@ Node CLI için `profile` değerini `node`, `entry` değerini `dist/cli.cjs` gibi
 
 Rust uygulamasında `bin`, Cargo’daki uygulama hedefinin adıdır. CMake için `profile` değeri `cmake`; birden çok uygulama varsa `bin` değeri CMake `add_executable` hedefinin adıdır. Verilen `OUTPUT_NAME` ile hedef adını karıştırmayın.
 
+## Go
+
+```json
+{"profile":"go","entry":"cmd/merhaba","name":"Merhaba"}
+```
+
+Go 1.18+ ve bir go.mod dosyası gerekir. Kök dizinde package main varsa entry gerekmez. Bir modülün içindeki cmd klasörü seçilebilir; yollar proje kökü içinde kalmalıdır. Go profilinde yalnız Standart mod bulunur. Bağımlılıkları mevcut Go araç zinciri çözer; uygun araç zinciri yerelde kurulu olmalıdır. Uygulama olmayan Go kitaplıkları EXE sonucu olarak gösterilmez.
+
 ## Android
 
 ```json

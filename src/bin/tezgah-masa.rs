@@ -38,7 +38,7 @@ mod runner {
             .min(height.saturating_mul(96) / MIN_WINDOW.1)
             .clamp(72, 768)
     }
-    pub const PROFILES: [(&str, &str); 7] = [
+    pub const PROFILES: [(&str, &str); 8] = [
         ("auto", "Otomatik algıla"),
         ("rust", "Rust  /  Cargo"),
         ("python", "Python  /  PyInstaller"),
@@ -46,6 +46,7 @@ mod runner {
         ("android", "Android  /  APK"),
         ("cmake", "C ve C++  /  CMake"),
         ("custom", "Özel  /  tezgah.json"),
+        ("go", "Go  /  go build"),
     ];
 
     // A dropped manifest selects the *project*, never an executable or an
@@ -60,6 +61,7 @@ mod runner {
         "gradlew.bat",
         "gradlew",
         "CMakeLists.txt",
+        "go.mod",
     ];
     fn unsafe_display(s: &str) -> bool {
         s.chars().any(|c| {
@@ -150,7 +152,7 @@ mod runner {
             }
         }
         pub fn supported(self, profile: &str) -> bool {
-            self == Self::Standard || !matches!(profile, "node" | "custom")
+            self == Self::Standard || !matches!(profile, "node" | "custom" | "go")
         }
     }
     pub const MODES: [Mode; 2] = [Mode::Standard, Mode::Quick];
@@ -194,6 +196,7 @@ mod runner {
                 "CMake yapılandırma",
                 "CMake derleme",
                 "Cargo derleme",
+                "Go derleme",
                 "Python ortamı",
                 "Python sözdizimi",
                 "Python paketleme",
@@ -985,6 +988,7 @@ mod runner {
                 json!({"kind":"timing","message":"SecretModule", "stage":"Python ortamı","elapsed_ms":10}),
                 json!({"kind":"timing","message":"SecretPath", "stage":"Python paketleme","elapsed_ms":14}),
                 json!({"kind":"timing","message":"SecretValue", "stage":"SecretStage\r\nPath", "elapsed_ms":1}),
+                json!({"kind":"timing","message":"SecretGoInfo", "stage":"Go derleme","elapsed_ms":3}),
                 json!({"kind":"timing","message":"SecretName", "stage":"verify","elapsed_ms":1}),
                 json!({"kind":"log","message":r#"{"kind":"timing","stage":"verify","elapsed_ms":99999}"#}),
             ];
@@ -1014,6 +1018,7 @@ mod runner {
                 "Arşiv hazırlığı: 2 ms",
                 "Python ortamı: 10 ms",
                 "Python paketleme: 14 ms",
+                "Go derleme: 3 ms",
                 "Diğer aşama: 1 ms",
                 "Çıktı doğrulama: 1 ms",
                 "Derleme motoru: 28 ms",
@@ -1602,8 +1607,9 @@ mod gui {
         let hint = match (mode, profile) {
             (Mode::Standard, _) if reuse => "Aynı ZIP denetlenir. Yalnız Python, tek EXE.",
             (Mode::Quick, _) if reuse => "Yalnız Python. Deneme klasörü, tek EXE değil.",
+            (Mode::Standard, "go") => "Go 1.18+ ve go.mod gerekir. Çıktı: EXE.",
             (Mode::Standard, _) => "Normal paketleme. Sonuç, seçili profile göre hazırlanır.",
-            (Mode::Quick, "node" | "custom") => "Hızlı deneme yok. Standart modu seçin.",
+            (Mode::Quick, "node" | "custom" | "go") => "Hızlı deneme yok. Standart modu seçin.",
             (Mode::Quick, "rust" | "cmake") => "Debug derlemesi. Dağıtım için standart modu seçin.",
             (Mode::Quick, "android") => "Debug APK; standart debug ise ek hız beklemeyin.",
             (Mode::Quick, "python") => "Deneme için uygulama klasörü; tek EXE değil.",
@@ -1910,7 +1916,7 @@ mod gui {
         let mut buf = vec![0u16; 32768];
         let filter = wide(concat!(
             "Proje dosyaları ve ZIP\0*.zip;tezgah.json;Cargo.toml;pyproject.toml;",
-            "package.json;settings.gradle;settings.gradle.kts;gradlew;gradlew.bat;CMakeLists.txt\0",
+            "package.json;settings.gradle;settings.gradle.kts;gradlew;gradlew.bat;CMakeLists.txt;go.mod\0",
             "ZIP dosyaları (*.zip)\0*.zip\0"
         ));
         let title = wide("Proje dosyası veya ZIP seçin");
@@ -2315,7 +2321,7 @@ mod gui {
         let profile_width = (w - dp(439)).clamp(dp(184), dp(334));
         let modes_x = dp(203) + profile_width;
         place(PROFILE_LABEL, dp(29), 190, profile_width, dp(22));
-        place(PROFILE, dp(29), 218, profile_width, dp(245));
+        place(PROFILE, dp(29), 218, profile_width, dp(260));
         place(JOBS_LABEL, dp(45) + profile_width, 190, dp(142), dp(22));
         place(JOBS, dp(45) + profile_width, 218, dp(142), dp(145));
         place(MODE_LABEL, modes_x, 190, dp(174), dp(22));
@@ -2441,7 +2447,7 @@ mod gui {
                 label(h, STATUS_LABEL, "Hazır", 2 | 0x80, 1);
                 label(h, LOG_LABEL, "İŞLEM &GÜNLÜĞÜ", 0, 4);
                 let out = control(h, "EDIT", LOG,
-                    "Dosya Gezgini’nden kopyalayıp Ctrl+V ile yapıştırın veya buraya sürükleyin.\r\n\r\nPlanı gör   Proje kodunu çalıştırmadan komutları inceler.\r\nDerle       Onayınızdan sonra projeyi çalıştırıp paketler.\r\nDurdur      Yalnızca bu penceredeki derlemeyi durdurur.\r\nParalel iş  Cargo, CMake ve Gradle için işçi sayısını belirler.\r\n\r\nYalnızca güvendiğiniz kaynakları derleyin.",
+                    "Dosya Gezgini’nden kopyalayıp Ctrl+V ile yapıştırın veya buraya sürükleyin.\r\n\r\nPlanı gör   Proje kodunu çalıştırmadan komutları inceler.\r\nDerle       Onayınızdan sonra projeyi çalıştırıp paketler.\r\nDurdur      Yalnızca bu penceredeki derlemeyi durdurur.\r\nParalel iş  Cargo, CMake, Gradle ve Go için işçi sayısını belirler.\r\n\r\nYalnızca güvendiğiniz kaynakları derleyin.",
                     0x00200844, 3);
                 control(h, "BUTTON", REPORT, "Rap&oru kopyala", 0xb, 1);
                 control(h, "BUTTON", PREVIOUS, "&Önceki başarı", 0xb, 1);
@@ -2835,6 +2841,14 @@ mod gui {
             assert!(!visible(REUSE) && !visible(REPORT) && !visible(PREVIOUS));
             complete(Err("Başka proje".to_string()));
             assert!(!enabled(REVEAL) && !visible(PREVIOUS));
+            let go = PROFILES.iter().position(|(name, _)| *name == "go").unwrap();
+            SendMessageW(child(PROFILE), 0x14e, go, 0); // CB_SETCURSEL
+            SendMessageW(h, 0x111, (1 << 16) | PROFILE as usize, child(PROFILE));
+            assert!(enabled(BUILD) && get(child(MODE_HINT)).contains("go.mod"));
+            SendMessageW(child(MODE), 0x14e, 1, 0);
+            SendMessageW(h, 0x111, (1 << 16) | MODE as usize, child(MODE));
+            assert!(!enabled(BUILD) && !enabled(PLAN));
+            assert!(get(child(MODE_HINT)).contains("Standart modu seçin"));
             assert_ne!(DestroyWindow(h), 0);
             release_ui();
         }
@@ -2919,7 +2933,7 @@ mod tests {
                 for job in [Job::Plan, Job::Build] {
                     let result =
                         arguments(job, project, Selection::new(profile, 0, mode), true, None);
-                    if mode == Mode::Quick && matches!(*key, "node" | "custom") {
+                    if mode == Mode::Quick && matches!(*key, "node" | "custom" | "go") {
                         assert!(result.is_err());
                     } else {
                         let args = result.unwrap();
@@ -2982,6 +2996,31 @@ mod tests {
         assert_eq!(args, ["doctor", "--json"]);
     }
     #[test]
+    fn go_profile_selects_standard_with_explicit_jobs_and_trust_only_for_build() {
+        let profile = PROFILES.iter().position(|(name, _)| *name == "go").unwrap();
+        let root = Path::new(r"C:\Örnek\Go programı");
+        for job in [Job::Build, Job::Plan] {
+            let trusted = job == Job::Build;
+            let standard = Selection::new(profile, 2, Mode::Standard);
+            let args = arguments(job, root, standard, trusted, None).unwrap();
+            assert_eq!(args[2], root.as_os_str());
+            assert!(args.windows(2).any(|a| a[0] == "--profile" && a[1] == "go"));
+            assert!(args.windows(2).any(|a| a[0] == "--jobs" && a[1] == "2"));
+            assert!(args
+                .windows(2)
+                .any(|a| a[0] == "--mode" && a[1] == "standard"));
+            assert_eq!(args.iter().any(|a| a == "--trusted"), trusted);
+            assert!(arguments(
+                job,
+                root,
+                Selection::new(profile, 2, Mode::Quick),
+                trusted,
+                None
+            )
+            .is_err());
+        }
+    }
+    #[test]
     fn quoted_manifest_selects_its_project_and_never_executes_a_file() {
         let dir = std::env::temp_dir().join(format!("Tezgâh UI & proje {}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -2989,6 +3028,7 @@ mod tests {
         for name in [
             "Cargo.toml",
             "CMakeLists.txt",
+            "go.mod",
             "package.json",
             "tezgah.json",
             "settings.gradle.kts",

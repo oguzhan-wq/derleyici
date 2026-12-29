@@ -1,5 +1,8 @@
 mod archive;
+mod artifact_check;
+mod cache_status;
 mod engine;
+mod golang;
 mod profile;
 mod python_stamp;
 
@@ -118,7 +121,7 @@ fn doctor(r: Reporter) {
         "PATH üzerindeki araçlar (sürüm ve eklenti denetimi derlemede yapılır):",
     );
     for name in [
-        "cargo", "python", "python3", "py", "node", "java", "cmake", "cl", "clang++", "g++",
+        "cargo", "go", "python", "python3", "py", "node", "java", "cmake", "cl", "clang++", "g++",
         "ccache",
     ] {
         r.say(
@@ -134,7 +137,7 @@ fn doctor(r: Reporter) {
     }
     r.say(
         "tool",
-        "Python: PyInstaller • Node: 25.5+ • Android: JDK + SDK + proje Gradle Wrapper • C/C++: CMake 3.15+ ve uygun derleyici (Visual Studio PATH dışında olabilir)",
+        "Go: 1.18+ • Python: PyInstaller • Node: 25.5+ • Android: JDK + SDK + proje Gradle Wrapper • C/C++: CMake 3.15+ ve uygun derleyici (Visual Studio PATH dışında olabilir)",
     );
 }
 
@@ -149,6 +152,8 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
     let action = args.first().map(String::as_str).unwrap_or("--help");
     match action {
         "plan" | "build" => {}
+        "cache" => return cache_status::cli(&args[1..], r.json).map_err(Into::into),
+        "verify" => return artifact_check::cli(&args[1..], r.json).map_err(Into::into),
         "doctor" => {
             doctor(r);
             return Ok(());
@@ -158,7 +163,7 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
             return Ok(());
         }
         "--help" | "-h" => {
-            r.say("log","tezgah doctor [--json]\ntezgah plan --project <klasör|zip> [--profile auto|python|rust|node|cmake|android|custom] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--reuse-zip] [--json]\ntezgah build --project <klasör|zip> --trusted [--profile ...] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--reuse-zip] [--cancel-file <yol>] [--json]\n--mode quick: Cargo dev, CMake Debug, PyInstaller 6+ klasör paketi, Android debug APK. Node ve özel komutlarda desteklenmez.\n--reuse-zip: Yalnızca Python ZIP’leri. Aynı arşiv tekrar seçildiğinde doğrulanmış kaynakları ve ara dosyaları kullanır; paketleme yine çalışır.\n--compiler-cache ccache: CMake + Ninja/Makefiles için yerel derleyici önbelleği (önceden kurulu ccache gerekli).\n--jobs: Cargo, CMake ve Gradle için eşzamanlı iş sayısı. Varsayılan: kullanılabilir işlemcilerin yarısı (1–4).\nYalnızca güvendiğiniz projeleri derleyin. Derleme, kod çalıştırabilir ve araçlar bağımlılık indirebilir.");
+            r.say("log","tezgah doctor [--json]\ntezgah cache --project <klasör> [--json]\ntezgah verify --file <exe|apk> [--sha256 <hash>] [--json]\ntezgah plan --project <klasör|zip> [--profile auto|python|rust|go|node|cmake|android|custom] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--reuse-zip] [--json]\ntezgah build --project <klasör|zip> --trusted [--profile ...] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--reuse-zip] [--cancel-file <yol>] [--json]\n--mode quick: Cargo dev, CMake Debug, PyInstaller 6+ klasör paketi, Android debug APK. Go, Node ve özel komutlarda desteklenmez.\n--reuse-zip: Yalnızca Python ZIP’leri. Aynı arşiv tekrar seçildiğinde doğrulanmış kaynakları ve ara dosyaları kullanır; paketleme yine çalışır.\n--compiler-cache ccache: CMake + Ninja/Makefiles için yerel derleyici önbelleği (önceden kurulu ccache gerekli).\n--jobs: Cargo, Go, CMake ve Gradle için eşzamanlı iş sayısı. Varsayılan: kullanılabilir işlemcilerin yarısı (1–4).\nYalnızca güvendiğiniz projeleri derleyin. Derleme, kod çalıştırabilir ve araçlar bağımlılık indirebilir.");
             return Ok(());
         }
         _ => return Err("Geçersiz komut. Yardım: tezgah --help".into()),
@@ -240,6 +245,7 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
     r.say("plan", format!("Profil: {}", plan.label));
     r.say("plan", format!("Derleme türü: {}", plan.mode.label()));
     match &plan.target {
+        Target::Go { .. }=>r.say("plan","Go 1.18+ • tek modül. Yerel araç zinciri, go.work kapalı; go.mod ve go.sum için geçici kopyalar kullanılır."),
         Target::Python { app_dir:Some(_), .. } => r.say("plan","PyInstaller 6+ gerekir. Uygulama klasörün içinden çalışır; yalnızca EXE’yi değil, tüm klasörü taşıyın."),
         Target::Android { quick_publish:Some(_), .. } => r.say("plan","Android hızlı deneme debug APK üretir. Standart da debug ise ek hız kazanımı beklenmez."),
         _=>{}
@@ -247,6 +253,7 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
     if matches!(
         plan.target,
         profile::Target::Cargo { .. }
+            | profile::Target::Go { .. }
             | profile::Target::CMake { .. }
             | profile::Target::Android { .. }
     ) {

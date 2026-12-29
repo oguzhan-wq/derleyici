@@ -86,6 +86,7 @@ fn project_subdir(mut p: PathBuf, ignore_generated: bool) -> PathBuf {
     const MARKERS: &[&str] = &[
         "tezgah.json",
         "Cargo.toml",
+        "go.mod",
         "Cargo.lock",
         "package.json",
         "CMakeLists.txt",
@@ -131,7 +132,7 @@ const BAD_SOURCE: &str = "ZIP çalışma alanındaki kaynaklar değişmiş. Yere
 const BAD_CACHE: &str =
     "ZIP önbelleğinde geçersiz dosya veya bağlantı var. --reuse-zip olmadan yeniden deneyin.";
 
-fn stream(
+pub(crate) fn stream(
     input: impl Read,
     mut output: impl Write,
     limit: u64,

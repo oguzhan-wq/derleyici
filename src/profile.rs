@@ -49,6 +49,11 @@ impl Mode {
 }
 
 pub enum Target {
+    Go {
+        out: PathBuf,
+        manifest: PathBuf,
+        workers: String,
+    },
     Cargo {
         quick_dir: Option<PathBuf>,
     },
@@ -215,6 +220,7 @@ fn select(root: &Path, c: &Config, requested: &str) -> AppResult<String> {
     let mut choices = Vec::new();
     for (p, signals) in [
         ("rust", &["Cargo.toml"][..]),
+        ("go", &["go.mod"][..]),
         ("cmake", &["CMakeLists.txt"][..]),
         ("python", &["main.py", "app.py", "pyproject.toml"][..]),
         ("node", &["package.json", "index.js", "index.cjs"][..]),
@@ -299,7 +305,7 @@ pub fn make(
     if ccache && profile != "cmake" {
         return Err("--compiler-cache ccache yalnızca CMake profilinde destekleniyor.".into());
     }
-    if quick && matches!(profile.as_str(), "node" | "custom") {
+    if quick && matches!(profile.as_str(), "node" | "custom" | "go") {
         return Err(format!(
             "{profile} profilinde hızlı deneme desteklenmiyor. --mode standard kullanın."
         ));
@@ -330,6 +336,36 @@ pub fn make(
         )))
     };
     let (label, target) = match profile.as_str() {
+        "go" => {
+            let package = crate::golang::package(root, c.entry.as_deref())?;
+            let out = output()?;
+            let manifest = dir.join(".tezgah-go.mod");
+            let step = Step::new(
+                pick_tool(&["go"]),
+                &[
+                    "build",
+                    "-buildmode=exe",
+                    "-buildvcs=false",
+                    "-trimpath",
+                    "-p",
+                    &jobs,
+                    "-modfile",
+                    &manifest.to_string_lossy(),
+                    "-o",
+                    &out.to_string_lossy(),
+                    &package,
+                ],
+            );
+            steps.push(step);
+            (
+                "Go / go build",
+                Target::Go {
+                    out,
+                    manifest,
+                    workers: jobs,
+                },
+            )
+        }
         "rust" => {
             if !root.join("Cargo.toml").is_file() {
                 return Err("Cargo.toml bulunamadı.".into());
