@@ -75,9 +75,15 @@ def exercise_output(binary, tag, asset, dest, runtime_digest):
     runtime(base)
     if runtime_digest != '-':
         require(sha256(base).hexdigest() == runtime_digest)
-    matches = [n for n in archive.toc if n.replace(chr(92), '/').rsplit('/',1)[-1] == 'etiket.txt']
-    require(len(matches)==1 and matches[0].replace(chr(92),'/')==dest+'/etiket.txt'
-            and archive.extract(matches[0]) == asset.encode() and archive.toc[matches[0]][4]=='x')
+    matches = [n for n in archive.toc if os.path.normcase(n.replace(chr(92), '/').rsplit('/',1)[-1]) == 'etiket.txt']
+    if len(matches) != 1 or matches[0].replace(chr(92), '/') != dest + '/etiket.txt':
+        raise ValueError('ASSET_PATH')
+    # Windows os.access(X_OK) can make PyInstaller store ordinary DATA as b.
+    key = matches[0]
+    if archive.toc[key][4] not in ({'x', 'b'} if os.name == 'nt' else {'x'}):
+        raise ValueError('ASSET_KIND')
+    if archive.toc[key][2] != len(asset.encode()) or archive.extract(key) != asset.encode():
+        raise ValueError('ASSET_BYTES')
     env = dict(os.environ, TZ_TAG=tag, TZ_DEST=dest, TZ_ASSET=asset)
     elapsed, total = exercise(binary, 7, env)
     require(total == 15655)

@@ -46,7 +46,7 @@ def failure_summary(text):
         for phrase in ('checking Analysis','checking PYZ','checking PKG','checking EXE',
                        'Python veri doğrulama','"kind":"result"','assertion failed',
                        'assertion `left == right` failed','trial checker failed','invalid or changed checkpoint',
-                       'ValueError:', 'TypeError:', 'KeyError:', 'FileNotFoundError:', 'PermissionError:',
+                       'ASSET_PATH', 'ASSET_KIND', 'ASSET_BYTES', 'ValueError:', 'TypeError:', 'KeyError:', 'FileNotFoundError:', 'PermissionError:',
                        'OSError:', 'RuntimeError:', 'AttributeError:', 'ModuleNotFoundError:',
                        'CalledProcessError:', 'TimeoutExpired:', 'BadZipFile:', 'UnicodeDecodeError:'):
             if phrase in line:
