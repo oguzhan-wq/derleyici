@@ -6,6 +6,7 @@ Rust ile yazılmış yerel Windows derleme konsolu. Bir kaynak klasörü veya ZI
 
 - [Hızlı başlangıç ve araç gereksinimleri](BASLA.md)
 - [Mimari](docs/MIMARI.md), [profil ayarları](docs/PROFILLER.md) ve [hız ölçümleri](docs/HIZ.md) ve [Windows tek EXE ölçüm protokolü](docs/WINDOWS-EXE-OLCUMU.md)
+- [Güvenilen projeleri sıralı derleme](docs/SIRALI-DERLEME.md)
 - [Örnek projeler](ornekler) ve [ölçüm betikleri](olcum)
 - [Doğrulanmış Windows kurulum çıktıları](../../actions)
 

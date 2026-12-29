@@ -1,0 +1,7 @@
+{
+  "projects": [
+    {"path":"rust-merhaba","profile":"rust","mode":"standard","jobs":1},
+    {"path":"cmake-merhaba","profile":"cmake","mode":"standard","jobs":2},
+    {"path":"go-merhaba","profile":"go","mode":"standard","jobs":1}
+  ]
+}

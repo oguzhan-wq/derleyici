@@ -447,6 +447,7 @@ struct Shared {
 pub struct Workspace {
     pub root: PathBuf,
     shared: Option<Shared>,
+    _preview: Option<Stage>,
     pub reused: bool,
 }
 
@@ -528,11 +529,26 @@ fn shared_import(path: &Path, cancel: &CancelToken) -> BuildResult<Workspace> {
             sources,
             folder,
         }),
+        _preview: None,
         reused,
     })
 }
 
 pub fn resolve_project(path: &Path, reuse: bool, cancel: &CancelToken) -> BuildResult<Workspace> {
+    resolve(path, reuse, false, cancel)
+}
+
+/// A queued plan needs temporary sources, not a retained ZIP import.
+pub fn resolve_preview(path: &Path, cancel: &CancelToken) -> BuildResult<Workspace> {
+    resolve(path, false, true, cancel)
+}
+
+fn resolve(
+    path: &Path,
+    reuse: bool,
+    preview: bool,
+    cancel: &CancelToken,
+) -> BuildResult<Workspace> {
     let fresh = |p: PathBuf| -> BuildResult<Workspace> {
         let root = native_path(
             p.canonicalize()
@@ -541,6 +557,7 @@ pub fn resolve_project(path: &Path, reuse: bool, cancel: &CancelToken) -> BuildR
         Ok(Workspace {
             root,
             shared: None,
+            _preview: None,
             reused: false,
         })
     };
@@ -566,13 +583,19 @@ pub fn resolve_project(path: &Path, reuse: bool, cancel: &CancelToken) -> BuildR
     let input = open_archive(path)?;
     let dest = base.join(unique());
     fs::create_dir(&dest).map_err(|e| err("Bu ZIP için çalışma klasörü açılamadı", e))?;
-    match unpack(input, Some(&dest), false, cancel) {
-        Ok(_) => fresh(project_subdir(dest, false)),
-        Err(e) => {
-            let _ = fs::remove_dir_all(&dest);
-            Err(e)
-        }
+    let mut stage = Stage {
+        path: dest,
+        published: false,
+    };
+    unpack(input, Some(&stage.path), false, cancel)?;
+    let mut workspace = fresh(project_subdir(stage.path.clone(), false))?;
+    if preview {
+        workspace._preview = Some(stage);
+    } else {
+        // Normal builds/plans keep their existing visible imported tree.
+        stage.published = true;
     }
+    Ok(workspace)
 }
 // Only these two directories per mode feed PyInstaller's incremental state.
 // Old publications never become inputs. Re-checking their bytes would be O(all

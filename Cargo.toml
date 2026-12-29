@@ -1,6 +1,6 @@
 [package]
 name = "tezgah"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2021"
 default-run = "tezgah"
 description = "Tezgâh — yerel derleme ve paketleme"

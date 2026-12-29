@@ -346,7 +346,7 @@ mod tests {
                 env,
                 true,
                 &self.1,
-                Reporter { json: false },
+                Reporter::new(false),
             )
         }
         fn publish(&self) -> Stamp {

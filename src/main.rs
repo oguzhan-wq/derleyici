@@ -1,5 +1,6 @@
 mod archive;
 mod artifact_check;
+mod batch;
 mod cache_status;
 mod engine;
 mod golang;
@@ -8,7 +9,7 @@ mod python_resources;
 mod python_stamp;
 
 use profile::{Mode, Target};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     env,
     path::{Path, PathBuf},
@@ -37,24 +38,65 @@ type BuildResult<T> = Result<T, BuildStop>;
 #[derive(Clone, Copy)]
 struct Reporter {
     json: bool,
+    batch_index: Option<usize>,
 }
 impl Reporter {
+    fn new(json: bool) -> Self {
+        Self {
+            json,
+            batch_index: None,
+        }
+    }
+    fn with_batch_index(self, index: usize) -> Self {
+        Self {
+            batch_index: Some(index),
+            ..self
+        }
+    }
+    fn emit(self, event: Value) {
+        if let Some(index) = self.batch_index {
+            println!(
+                "{}",
+                json!({"kind":"batch_project_event","index":index,"event":event})
+            );
+        } else {
+            println!("{event}");
+        }
+    }
+    fn text(self, message: &str) {
+        if let Some(index) = self.batch_index {
+            for line in message.split('\n') {
+                let line: String = line
+                    .chars()
+                    .map(|c| {
+                        if c.is_control() && c != '\t' {
+                            '�'
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                println!("[{index}] {line}");
+            }
+        } else {
+            println!("{message}");
+        }
+    }
     fn say(self, kind: &str, message: impl AsRef<str>) {
         let message = message.as_ref();
         if self.json {
-            println!("{}", json!({"kind":kind,"message":message}));
+            self.emit(json!({"kind":kind,"message":message}));
         } else {
-            println!("{}", message);
+            self.text(message);
         }
     }
     fn timing(self, stage: &str, message: &str, elapsed_ms: u128) {
         if self.json {
-            println!(
-                "{}",
-                json!({"kind":"timing","stage":stage,"message":message,"elapsed_ms":elapsed_ms})
+            self.emit(
+                json!({"kind":"timing","stage":stage,"message":message,"elapsed_ms":elapsed_ms}),
             );
         } else {
-            println!("{message} • {:.2} sn", elapsed_ms as f64 / 1000.);
+            self.text(&format!("{message} • {:.2} sn", elapsed_ms as f64 / 1000.));
         }
     }
 
@@ -76,10 +118,7 @@ impl Reporter {
             elapsed_ms as f64 / 1000.
         );
         if self.json {
-            println!(
-                "{}",
-                json!({"kind":"result","message":message,"outputs":outputs,"mode":plan.mode.id(),"artifact_type":artifact_type,"elapsed_ms":elapsed_ms})
-            );
+            self.emit(json!({"kind":"result","message":message,"outputs":outputs,"mode":plan.mode.id(),"artifact_type":artifact_type,"elapsed_ms":elapsed_ms}));
         } else {
             for file in outputs {
                 let kind = if artifact_type == "application-directory" {
@@ -87,9 +126,9 @@ impl Reporter {
                 } else {
                     "ÇIKTI"
                 };
-                println!("{kind}: {}", file.display());
+                self.text(&format!("{kind}: {}", file.display()));
             }
-            println!("{message}");
+            self.text(&message);
         }
     }
 }
@@ -148,11 +187,16 @@ fn default_jobs(cores: usize) -> usize {
     (cores / 2).clamp(1, 4)
 }
 
-fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
+fn run_with_cancel(
+    r: Reporter,
+    args: &[String],
+    batch_cancel: Option<&engine::CancelToken>,
+) -> BuildResult<()> {
     let start = Instant::now();
     let action = args.first().map(String::as_str).unwrap_or("--help");
     match action {
         "plan" | "build" => {}
+        "batch" if batch_cancel.is_none() => return batch::cli(&args[1..], r),
         "cache" => return cache_status::cli(&args[1..], r.json).map_err(Into::into),
         "verify" => return artifact_check::cli(&args[1..], r.json).map_err(Into::into),
         "doctor" => {
@@ -164,7 +208,7 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
             return Ok(());
         }
         "--help" | "-h" => {
-            r.say("log","tezgah doctor [--json]\ntezgah cache --project <klasör> [--json]\ntezgah verify --file <exe|apk> [--sha256 <hash>] [--json]\ntezgah plan --project <klasör|zip> [--profile auto|python|rust|go|node|cmake|android|custom] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--reuse-zip] [--json]\ntezgah build --project <klasör|zip> --trusted [--profile ...] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--reuse-zip] [--cancel-file <yol>] [--json]\n--mode quick: Cargo dev, CMake Debug, PyInstaller 6+ klasör paketi, Android debug APK. Go, Node ve özel komutlarda desteklenmez.\n--reuse-zip: Yalnızca Python ZIP’leri. Aynı arşiv tekrar seçildiğinde doğrulanmış kaynakları ve ara dosyaları kullanır; paketleme yine çalışır.\n--compiler-cache ccache: CMake + Ninja/Makefiles için yerel derleyici önbelleği (önceden kurulu ccache gerekli).\n--jobs: Cargo, Go, CMake ve Gradle için eşzamanlı iş sayısı. Varsayılan: kullanılabilir işlemcilerin yarısı (1–4).\nYalnızca güvendiğiniz projeleri derleyin. Derleme, kod çalıştırabilir ve araçlar bağımlılık indirebilir.");
+            r.say("log","tezgah doctor [--json]\ntezgah batch --file <kuyruk.json> [--plan|--trusted] [--continue-on-error] [--cancel-file <yol>] [--json]\ntezgah cache --project <klasör> [--json]\ntezgah verify --file <exe|apk> [--sha256 <hash>] [--json]\ntezgah plan --project <klasör|zip> [--profile auto|python|rust|go|node|cmake|android|custom] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--reuse-zip] [--json]\ntezgah build --project <klasör|zip> --trusted [--profile ...] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--reuse-zip] [--cancel-file <yol>] [--json]\n--mode quick: Cargo dev, CMake Debug, PyInstaller 6+ klasör paketi, Android debug APK. Go, Node ve özel komutlarda desteklenmez.\n--reuse-zip: Yalnızca Python ZIP’leri. Aynı arşiv tekrar seçildiğinde doğrulanmış kaynakları ve ara dosyaları kullanır; paketleme yine çalışır.\n--compiler-cache ccache: CMake + Ninja/Makefiles için yerel derleyici önbelleği (önceden kurulu ccache gerekli).\n--jobs: Cargo, Go, CMake ve Gradle için eşzamanlı iş sayısı. Varsayılan: kullanılabilir işlemcilerin yarısı (1–4).\nYalnızca güvendiğiniz projeleri derleyin. Derleme, kod çalıştırabilir ve araçlar bağımlılık indirebilir.");
             return Ok(());
         }
         _ => return Err("Geçersiz komut. Yardım: tezgah --help".into()),
@@ -211,7 +255,13 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
     if action == "build" && !trusted {
         return Err("Güven onayı eksik. Önce planı inceleyin; yalnızca güvendiğiniz projelerde --trusted kullanın.".into());
     }
-    let cancel = engine::CancelToken::new(cancel_path)?;
+    let single_cancel;
+    let cancel = if let Some(shared) = batch_cancel {
+        shared
+    } else {
+        single_cancel = engine::CancelToken::new(cancel_path)?;
+        &single_cancel
+    };
     cancel.checkpoint()?;
     let input = path.ok_or("--project ile kaynak klasörü veya ZIP dosyası seçin.")?;
     if input.is_file() {
@@ -225,7 +275,11 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
         );
     }
     let import_started = Instant::now();
-    let workspace = archive::resolve_project(input, reuse_zip, &cancel)?;
+    let workspace = if action == "plan" && batch_cancel.is_some() {
+        archive::resolve_preview(input, cancel)?
+    } else {
+        archive::resolve_project(input, reuse_zip, cancel)?
+    };
     let root = &workspace.root;
     let status = if workspace.reused {
         "ZIP içeriği doğrulandı; mevcut çalışma alanı kullanılacak"
@@ -288,10 +342,11 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
         r.say("plan", "CMake File API ile tek uygulama hedefi seçilir. Birden fazla hedef varsa tezgah.json içine bin ekleyin.");
     }
     if action == "build" {
-        let outputs = engine::execute(&workspace, &plan, &cancel, r)?;
+        let outputs = engine::execute(&workspace, &plan, cancel, r)?;
         cancel.checkpoint()?;
         r.finish(&outputs, &plan, start.elapsed().as_millis());
     } else {
+        cancel.checkpoint()?;
         r.say("plan", "Plan hazır. Proje kodu çalıştırılmadı.");
     }
     Ok(())
@@ -300,10 +355,8 @@ fn main() {
     #[cfg(windows)]
     engine::maybe_run_trampoline();
     let args: Vec<_> = env::args().skip(1).collect();
-    let r = Reporter {
-        json: args.iter().any(|s| s == "--json"),
-    };
-    match run(r, args) {
+    let r = Reporter::new(args.iter().any(|s| s == "--json"));
+    match run_with_cancel(r, &args, None) {
         Ok(()) => {}
         Err(BuildStop::Canceled) => {
             r.say(

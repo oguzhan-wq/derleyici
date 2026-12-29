@@ -50,6 +50,11 @@ jobs:
         env:
           PYTHONUTF8: '1'
         run: python -u ci/check_go.py target/release/tezgah.exe
+      - name: Build and run native programs from one serial queue
+        shell: pwsh
+        env:
+          PYTHONUTF8: '1'
+        run: python -u ci/check_batch_native.py target/release/tezgah.exe
       - name: Cancel a running build through the release EXE
         shell: pwsh
         env:
@@ -65,7 +70,7 @@ jobs:
         run: ./ci/windows-smoke.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: Tezgah-0.6.1-Windows-x64
+          name: Tezgah-0.7.0-Windows-x64
           path: teslim/
           if-no-files-found: error
           retention-days: 30
