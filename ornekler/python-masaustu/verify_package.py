@@ -38,7 +38,7 @@ def run(cmd, *, seconds, environment, directory, context):
     return result.stdout
 
 
-def verify(cli):
+def verify(cli, compression=None):
     with tempfile.TemporaryDirectory(prefix="tz-tk-", dir=os.getenv("RUNNER_TEMP")) as tmp:
         tmp = Path(tmp).resolve()
         src = tmp / "Kaynak Örnek"
@@ -61,9 +61,10 @@ def verify(cli):
             [cli, "--version"], seconds=3, environment=environment, directory=tmp,
             context="Tezgâh sürümü",
         ).decode("utf-8").strip()
+        optional = ["--python-compression", compression] if compression else []
         raw = run(
             [cli, "build", "--project", src, "--mode", "standard", "--trusted", "--json",
-             "--cancel-file", tmp / "iptal"],
+             "--cancel-file", tmp / "iptal", *optional],
             seconds=65, environment=environment, directory=tmp, context="Tek dosya derlemesi",
         )
         events = [json.loads(line) for line in raw.splitlines()]
@@ -105,7 +106,7 @@ def verify(cli):
         require(set(run_dir.iterdir()) == {copy, report}, "Uygulama dizinine beklenmeyen dosya geldi.")
         with copy.open("rb") as file:
             digest = hashlib.file_digest(file, "sha256").hexdigest()
-        return {"tezgah": version, "platform": sys.platform, "bytes": copy.stat().st_size,
+        return {"tezgah": version, "platform": sys.platform, "compression": compression or "default", "bytes": copy.stat().st_size,
                 "sha256": digest, "smoke": EXPECTED}
 
 
@@ -113,8 +114,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=Path)
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--compression", choices=("standard", "fast"))
     args = parser.parse_args()
-    result = verify(args.cli.resolve(strict=True))
+    result = verify(args.cli.resolve(strict=True), args.compression)
     text = json.dumps(result, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
     if args.report:
         with args.report.open("x", encoding="utf-8") as output:

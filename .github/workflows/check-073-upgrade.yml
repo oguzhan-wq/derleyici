@@ -1,0 +1,53 @@
+name: Tezgah 0.7.3 kurulum ve masaustu dogrulamasi
+on:
+  push:
+    branches: [deneme/073-dogrulama]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows-upgrade:
+    runs-on: windows-2022
+    timeout-minutes: 23
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Wait for candidate to pass native tests
+        timeout-minutes: 13
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run watch 52573828049 -R oguzhan-wq/derleyici --interval 15 --exit-status
+          if ($LASTEXITCODE) { throw 'Candidate native tests failed.' }
+      - uses: actions/download-artifact@v4
+        with:
+          name: Tezgah-0.7.2-Windows-x64
+          path: former
+          run-id: 52562150493
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: Tezgah-0.7.3-Windows-x64
+          path: latest
+          run-id: 52573828049
+          github-token: ${{ github.token }}
+      - name: Upgrade and check real Windows binaries, Tk, SQLite and settings
+        shell: pwsh
+        run: ./ci/check-073-upgrade.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tezgah-0.7.3-Dogrulama
+          path: |
+            tezgah-compression.bmp
+            tk-standard.json
+            tk-fast.json
+          if-no-files-found: error
+          retention-days: 30
