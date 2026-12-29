@@ -787,8 +787,11 @@ pub fn execute(
                 let metadata = p
                     .symlink_metadata()
                     .map_err(|_| "Cargo kuyruk çıktısı eksik.")?;
+                // Cargo can legitimately hard-link release/<bin> to its
+                // same-target deps/<bin>-<hash>. Reject path redirects, not
+                // this normal build output layout.
                 if !metadata.is_file()
-                    || !crate::archive::plain(&metadata)
+                    || (cfg!(windows) && !crate::archive::plain(&metadata))
                     || contained(dir, p)? != *p
                 {
                     return Err(
