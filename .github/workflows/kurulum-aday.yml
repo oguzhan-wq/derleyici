@@ -1,0 +1,23 @@
+name: Windows kurulum korumasi adayi
+on:
+  push:
+    branches: [deneme/windows-kurulum-20261229]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Windows executable branding and version resources
+        shell: pwsh
+        run: ./ci/link_windows_resources.ps1
+      - name: Install, Win32 plan, uninstall and preserve collision files
+        shell: pwsh
+        run: ./ci/windows-smoke.ps1

@@ -47,13 +47,46 @@ Function .onInit
   ${EndIf}
 FunctionEnd
 
+Function CheckDestination
+  ReadRegStr $0 HKCU "${REG_APP}" "InstallDir"
+  ReadRegStr $1 HKCU "${REG_UNINSTALL}" "InstallLocation"
+  ; Do not redirect shared Start Menu shortcuts away from an existing install.
+  ${If} $0 != ""
+  ${AndIf} $0 != $INSTDIR
+    Goto refuse
+  ${EndIf}
+  ${If} $1 != ""
+  ${AndIf} $1 != $INSTDIR
+    Goto refuse
+  ${EndIf}
+  ${If} $0 == $INSTDIR
+  ${AndIf} $1 == $INSTDIR
+    Return
+  ${EndIf}
+  IfFileExists "$INSTDIR\tezgah.exe" refuse
+  IfFileExists "$INSTDIR\tezgah-masa.exe" refuse
+  IfFileExists "$INSTDIR\BASLA.md" refuse
+  IfFileExists "$INSTDIR\Kaldir.exe" refuse
+  Return
+  refuse:
+    MessageBox MB_ICONSTOP "Kurulum durdu: Hedefte aynı adlı dosyalar veya başka bir Tezgâh kurulumu var. Boş bir klasör seçin ya da önce eski kurulumu kaldırın." /SD IDOK
+    SetErrorLevel 2
+    Abort
+FunctionEnd
+
 Section "Tezgâh"
   SetShellVarContext current
+  Call CheckDestination
+  ClearErrors
   SetOutPath "$INSTDIR"
   File "${BIN_DIR}\tezgah.exe"
   File "${BIN_DIR}\tezgah-masa.exe"
   File "..\BASLA.md"
   WriteUninstaller "$INSTDIR\Kaldir.exe"
+  ${If} ${Errors}
+    SetErrorLevel 3
+    Abort
+  ${EndIf}
   CreateDirectory "$SMPROGRAMS\Tezgah"
   CreateShortcut "$SMPROGRAMS\Tezgah\Tezgah.lnk" "$INSTDIR\tezgah-masa.exe"
   CreateShortcut "$SMPROGRAMS\Tezgah\Kaldir.lnk" "$INSTDIR\Kaldir.exe"
@@ -69,8 +102,16 @@ SectionEnd
 
 Section "Uninstall"
   SetShellVarContext current
-  ; Do not unregister another installation or remove user-owned settings.
+  ; A copied uninstaller must not delete files in an unrelated folder.
   ReadRegStr $0 HKCU "${REG_APP}" "InstallDir"
+  ReadRegStr $1 HKCU "${REG_UNINSTALL}" "InstallLocation"
+  ${If} $0 != $INSTDIR
+  ${OrIf} $1 != $INSTDIR
+    MessageBox MB_ICONSTOP "Bu kaldırıcı kayıtlı Tezgâh kurulumuyla eşleşmiyor." /SD IDOK
+    SetErrorLevel 2
+    Abort
+  ${EndIf}
+  ; Do not unregister another installation or remove user-owned settings.
   ${If} $0 == $INSTDIR
     Delete "$SMPROGRAMS\Tezgah\Tezgah.lnk"
     Delete "$SMPROGRAMS\Tezgah\Kaldir.lnk"

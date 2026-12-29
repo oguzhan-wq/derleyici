@@ -32,6 +32,16 @@ try {
 } finally { Pop-Location }
 
 # NSIS requires /D= as the last argument, unquoted even when it contains spaces.
+$collision = Join-Path $env:RUNNER_TEMP "Tezgah Dosya Deneme $([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $collision | Out-Null
+$collisionDoc = Join-Path $collision 'BASLA.md'
+Set-Content -LiteralPath $collisionDoc -Value 'user-owned-file' -NoNewline
+$attempt = Start-Process -FilePath $setup -ArgumentList "/S /D=$collision" -Wait -PassThru
+if ($attempt.ExitCode -eq 0 -or (Test-Path "$collision\tezgah.exe") -or
+    (Get-Content -LiteralPath $collisionDoc -Raw) -ne 'user-owned-file' -or $reg.OpenSubKey($appKey)) {
+    throw 'Sahipsiz dizinde aynı adlı kullanıcı dosyası korunamadı.'
+}
+
 $p = Start-Process -FilePath $setup -ArgumentList "/S /D=$installDir" -Wait -PassThru
 if ($p.ExitCode) { throw "Kurulum başarısız: $($p.ExitCode)" }
 foreach ($name in 'tezgah.exe','tezgah-masa.exe') {
@@ -53,23 +63,22 @@ $reported = & "$installDir\tezgah.exe" --version
 if ($LASTEXITCODE -or $reported -notlike "* $version") { throw 'Kurulan sürüm yanlış.' }
 & "$installDir\tezgah.exe" doctor
 if ($LASTEXITCODE) { throw 'Kurulumdan gelen CLI başlamadı.' }
-$gui = Start-Process -FilePath "$installDir\tezgah-masa.exe" -PassThru
-try {
-    Start-Sleep -Seconds 3
-    if ($gui.HasExited) { throw 'Masaüstü uygulaması açılışta kapandı.' }
-} finally {
-    if (!$gui.HasExited) {
-        $null = $gui.CloseMainWindow()
-        if (!$gui.WaitForExit(5000)) { $gui.Kill(); $gui.WaitForExit() }
-    }
-    $gui.Dispose()
-}
+$env:PYTHONUTF8 = '1'
+python -u ci/check_gui_windows.py "$installDir\tezgah-masa.exe"
+if ($LASTEXITCODE) { throw 'Native Win32 pencere ve plan geçişi doğrulanmadı.' }
 
 # A removed application must not take local settings or user-created output with it.
 $settings = $reg.OpenSubKey($appKey, $true)
 if (!$settings -or $settings.GetValue('InstallDir') -ne $installDir) { throw 'Kurulum kaydı eksik.' }
 $settings.SetValue('TestPreference', 'keep')
 $settings.Dispose()
+$copied = Join-Path $collision 'Kaldir.exe'
+Copy-Item -LiteralPath "$installDir\Kaldir.exe" -Destination $copied
+$attempt = Start-Process -FilePath $copied -ArgumentList '/S' -Wait -PassThru
+if ($attempt.ExitCode -eq 0 -or (Get-Content -LiteralPath $collisionDoc -Raw) -ne 'user-owned-file' -or
+    !(Test-Path -LiteralPath "$installDir\tezgah.exe")) {
+    throw 'Farklı dizine kopyalanan kaldırıcı beklenmedik bir işlem yaptı.'
+}
 $sentinel = Join-Path $installDir 'deneme-cikti.txt'
 Set-Content -LiteralPath $sentinel -Value 'keep' -NoNewline
 $p = Start-Process -FilePath "$installDir\Kaldir.exe" -ArgumentList '/S' -Wait -PassThru
