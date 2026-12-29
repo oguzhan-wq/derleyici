@@ -6,6 +6,9 @@ the same host. --ccache separately measures building twice from an empty build
 directory, with/without populated local ccache entries. --compare-modes builds
 identical sources under each profile, then separately times useful work inside
 each executable. These figures are not general performance guarantees.
+For controlled runs set TEZGAH_EXPECT_CXX to the absolute, unquoted compiler
+path (PowerShell: (Get-Command cl.exe).Source). A different generator may use
+different flags, SDK or linker even when the compiler is identical.
 """
 import argparse
 import os
@@ -17,6 +20,7 @@ from statistics import median
 import subprocess
 import tempfile
 from time import perf_counter
+from typing import NamedTuple
 
 from check_builds import EXE, REPO, require, run_cli, sha256
 
@@ -106,35 +110,75 @@ def expected_value(units, boundary=13):
     return score
 
 
-def object_state(directory, build="cmake"):
-    # MSVC uses unit_000.obj; Ninja/Makefiles normally use unit_000.cpp.o.
-    # Only our fixture's C++ objects count, not compiler-probe files or archives.
-    expression = re.compile(r"^(main|unit_\d{3})(?:\.cpp)?\.(?:o|obj)$")
+def object_state(directory, units, generator, build="cmake", configuration="Release"):
+    # The workload fixes which target owns each generated translation unit.
+    # A recursive basename walk also sees compiler helper objects (e.g. a
+    # main.obj from a probe). Count only exact target-owned locations.
+    tree = directory / ".tezgah" / build
+    targets = [("main", "terrain_cost")] + [
+        (f"unit_{i:03}", "zone_a" if i < units // 2 else "zone_b")
+        for i in range(units)
+    ]
+    visual_studio = generator.startswith("Visual Studio ")
+    ninja = generator in ("Ninja", "Ninja Multi-Config")
+    require(visual_studio or ninja or "Makefiles" in generator,
+            f"C++ nesne dizilimi doğrulanamayan CMake üreticisi: {generator}")
     rows = {}
-    for item in (directory / ".tezgah" / build).rglob("*"):
-        if match := expression.fullmatch(item.name):
-            name = match[1]
-            require(name not in rows, f"Belirsiz nesne dosyası: {item}")
-            stat = item.stat()
-            rows[name] = (stat.st_mtime_ns, sha256(item))
+    for name, target in targets:
+        if visual_studio:
+            folder = tree / f"{target}.dir" / configuration
+            names = (f"{name}.obj", f"{name}.cpp.obj")
+        else:
+            folder = tree / "CMakeFiles" / f"{target}.dir"
+            if generator == "Ninja Multi-Config":
+                folder /= configuration
+            names = (f"{name}.cpp.o", f"{name}.cpp.obj")
+        candidates = [folder / filename for filename in names if (folder / filename).is_file()]
+        require(len(candidates) == 1,
+                f"{target}/{name}.cpp için beklenen tek nesne dosyası bulunamadı: "
+                f"dizin={folder}, beklenen={names!r}, bulunan={candidates!r}")
+        item = candidates[0]
+        stat = item.stat()
+        rows[name] = (stat.st_mtime_ns, sha256(item))
     return rows
+
+
+class Toolchain(NamedTuple):
+    generator: str
+    compiler: Path
+    digest: str
+
+
+def exact_compiler(value):
+    path = Path(value)
+    require(path.is_absolute(), f"C++ derleyici yolu mutlak değil: {value!r}")
+    compiler = path.resolve(strict=True)
+    require(compiler.is_file(), f"C++ derleyici ikilisi bulunamadı: {compiler}")
+    return compiler
 
 
 def cmake_toolchain(directory, subdir):
     build = directory / ".tezgah" / subdir
     cache = (build / "CMakeCache.txt").read_text(encoding="utf-8", errors="replace")
     generator = re.search(r"^CMAKE_GENERATOR:INTERNAL=(.+)$", cache, re.MULTILINE)
-    compiler = re.search(r"^CMAKE_CXX_COMPILER:[^=]+=(.+)$", cache, re.MULTILINE)
-    if not compiler:
+    entry = re.search(r"^CMAKE_CXX_COMPILER:[^=]+=(.+)$", cache, re.MULTILINE)
+    compilers = [entry[1]] if entry else []
+    if not compilers:
         # Some Visual Studio generators store compiler discovery only in the
         # generated toolchain file, not as a CMakeCache.txt entry.
-        for info in sorted((build / "CMakeFiles").glob("*/CMakeCXXCompiler.cmake"), reverse=True):
+        for info in sorted((build / "CMakeFiles").glob("*/CMakeCXXCompiler.cmake")):
             text = info.read_text(encoding="utf-8", errors="replace")
-            compiler = re.search(r'^set\(CMAKE_CXX_COMPILER "([^"]+)"\)', text, re.MULTILINE)
-            if compiler:
-                break
-    require(generator and compiler, f"CMake üreticisi/derleyicisi okunamadı: {build}")
-    return generator[1], os.path.normcase(compiler[1])
+            match = re.search(r'^set\(CMAKE_CXX_COMPILER "([^"]+)"\)', text, re.MULTILINE)
+            if match:
+                compilers.append(match[1])
+    require(generator and compilers, f"CMake üreticisi/derleyicisi okunamadı: {build}")
+    paths = {exact_compiler(raw) for raw in compilers}
+    require(len(paths) == 1, f"Birden fazla C++ derleyicisi kaydedilmiş: {paths!r}")
+    compiler = paths.pop()
+    if (wanted := os.environ.get("TEZGAH_EXPECT_CXX")) is not None:
+        expected = exact_compiler(wanted)
+        require(compiler == expected, f"Farklı C++ derleyicisi kullanıldı: gerçek={compiler}, beklenen={expected}")
+    return Toolchain(generator[1], compiler, sha256(compiler))
 
 
 def scenario(cli, directory, units, extra=()):
@@ -143,6 +187,7 @@ def scenario(cli, directory, units, extra=()):
     edit = units // 2  # first tile of zone_b; zone_a should not recompile
     run_cli(cli, directory, "plan", extra=extra)
     previous = {}
+    first_toolchain = None
     rows = []
     for label, expected_count, value in (
         ("Temiz", units + 1, expected),
@@ -157,8 +202,11 @@ def scenario(cli, directory, units, extra=()):
         wall_ms = round((perf_counter() - started) * 1000)
         actual = subprocess.check_output([binary], cwd=binary.parent, text=True, timeout=45).strip()
         require(actual == f"Cost {value}", f"{label}: çıktı yanlış veya eski: {actual!r}")
-        current = object_state(directory)
-        require(len(current) == units + 1, "Beklenen C++ nesne dosyalarının tamamı bulunamadı.")
+        toolchain = cmake_toolchain(directory, "cmake")
+        require(first_toolchain is None or toolchain == first_toolchain,
+                "Derleme turunda CMake üreticisi veya C++ derleyicisi değişti.")
+        first_toolchain = toolchain
+        current = object_state(directory, units, toolchain.generator)
         changed = [name for name, state in current.items() if state != previous.get(name)]
         require(len(changed) == expected_count, f"{label}: değişen birimler {changed!r}")
         if expected_count == 1:
@@ -167,8 +215,7 @@ def scenario(cli, directory, units, extra=()):
         digest = sha256(binary)
         rows.append((label, tool_ms, wall_ms, len(changed), value, timings, digest))
     require(rows[0][-1] != rows[-1][-1], "Kaynak değişikliği çıktı SHA-256 değerine yansımadı.")
-    generator, compiler = cmake_toolchain(directory, "cmake")
-    return generator, Path(compiler).name, rows
+    return first_toolchain, rows
 
 
 def cache_scenario(cli, root, units, extra, mode="standard"):
@@ -197,12 +244,18 @@ def cache_scenario(cli, root, units, extra, mode="standard"):
 
     before = stats()
     rows = []
+    first_toolchain = None
     for label in ("Boş nesne dizini / boş ccache", "Boş nesne dizini / dolu ccache"):
         binary, elapsed = run_cli(cli, project, "build", trusted=True,
                                   extra=(*extra, "--compiler-cache", "ccache", *mode_arg),
                                   expected_mode=mode if mode == "quick" else None)
         actual = subprocess.check_output([binary], cwd=binary.parent, text=True, timeout=15).strip()
-        require(actual == expected and len(object_state(project, build)) == units + 1,
+        toolchain = cmake_toolchain(project, build)
+        require(first_toolchain is None or toolchain == first_toolchain,
+                "ccache turları aynı CMake üreticisi ve derleyici ile çalışmadı.")
+        first_toolchain = toolchain
+        configuration = "Debug" if mode == "quick" else "Release"
+        require(actual == expected and len(object_state(project, units, toolchain.generator, build, configuration)) == units + 1,
                 f"ccache: eksik ya da eski çıktı: {actual!r}")
         after = stats()
         misses, hits = (now - old for now, old in zip(after, before))
@@ -242,9 +295,9 @@ def compare_modes(cli, root, units, extra):
         binary, build_ms = run_cli(cli, project, "build", trusted=True,
                                    extra=(*extra, "--mode", mode), expected_mode=mode)
         wall_ms = round((perf_counter() - started) * 1000)
-        require(len(object_state(project, subdir)) == units + 1,
-                f"{mode}: tüm nesneler temiz dizinde üretilmedi.")
         toolchain = cmake_toolchain(project, subdir)
+        require(len(object_state(project, units, toolchain.generator, subdir, flavor)) == units + 1,
+                f"{mode}: tüm nesneler temiz dizinde üretilmedi.")
         require(first_toolchain is None or toolchain == first_toolchain,
                 "Modlar aynı CMake derleyicisi ve üreticisini kullanmadı.")
         first_toolchain = toolchain
@@ -263,6 +316,8 @@ def compare_modes(cli, root, units, extra):
              f"Çalışma süresi, program içinde {iterations} gerçek hesaplamanın üç ölçüm medyanıdır; "
              "başlatma ve derleme bu ölçüme dahil değildir. Her çıktı aynı hesap sonucuyla doğrulanır. "
              "Debug optimizasyonu kapalı olabilir ve dağıtım sürümü değildir.", "",
+             f"Üretici: {first_toolchain.generator} · Derleyici: {first_toolchain.compiler} "
+             f"· SHA-256: {first_toolchain.digest}", "",
              "| Mod | Yapılandırma | Derleme (ms) | Duvar saati (ms) | Program içi medyan (ms) | Çıktı bayt | Hesap sonucu |",
              "|---|---|---:|---:|---:|---:|---:|"]
     for mode, flavor, build_ms, wall_ms, work_ms, size, result in rows:
@@ -276,9 +331,12 @@ def report(results, units, cache_report=""):
              f"iki statik kütüphane ve bir uygulama; toplam **{units + 1} C++ birimi**.",
              "Temiz aşama boş derleme dizini kullanır; işletim sistemi diski önbelleği sıfırlanmaz. "
              "Süreler tek çalıştırmanın ölçümüdür, hız garantisi değildir. "
-             "Nesne sayımına yalnızca örneğin .o/.obj dosyaları girer. Çıktı ayrıca çalıştırılır.", ""]
-    for label, generator, compiler, rows in results:
-        lines.extend([f"**{label}** · `{generator}` · `{compiler}`", "",
+             "Nesne sayımı yalnızca örneğin hedef dizinlerindeki .o/.obj dosyalarına bakar. "
+             "Derleyici yolu ve SHA-256 kaydedilir. Aynı ikili kullanılsa bile üreticilerin "
+             "derleme/bağlama seçenekleri ve SDK ayarları farklı olabilir. Çıktı ayrıca çalıştırılır.", ""]
+    for label, toolchain, rows in results:
+        lines.extend([f"**{label}** · {toolchain.generator}",
+                      f"Derleyici: {toolchain.compiler} · SHA-256: {toolchain.digest}", "",
                       "| Senaryo | CLI (ms) | Duvar saati (ms) | CMake kur/derle (ms) | Derlenen C++ birimi | Çıktı | SHA-256 |",
                       "|---|---:|---:|---:|---:|---:|---|"])
         for case, tool_ms, wall_ms, changed, value, timings, digest in rows:
@@ -314,9 +372,9 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="tz-cmake-", dir=os.environ.get("RUNNER_TEMP")) as root:
         results = []
         for index, (label, cli, variant_args) in enumerate(executables):
-            generator, compiler, rows = scenario(cli, Path(root) / f"terrain-{index}", args.units, variant_args)
+            toolchain, rows = scenario(cli, Path(root) / f"terrain-{index}", args.units, variant_args)
             version = subprocess.check_output([cli, "--version"], timeout=15).decode().strip()
-            results.append((label + " " + version, generator, compiler, rows))
+            results.append((label + " " + version, toolchain, rows))
         cache_report = cache_scenario(args.cli.resolve(strict=True), Path(root), args.units, extra) if args.ccache else ""
         if args.ccache and args.compare_modes:
             cache_report += "\n" + cache_scenario(args.cli.resolve(strict=True), Path(root), args.units, extra, mode="quick")

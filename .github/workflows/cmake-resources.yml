@@ -1,0 +1,29 @@
+name: Windows CMake kaynak kullanimi
+on:
+  push:
+    branches: [deneme/ninja-isci-yuku]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare executable and observer
+        shell: pwsh
+        run: |
+          cargo +stable build --locked --release --bin tezgah
+          if ($LASTEXITCODE) { throw 'CLI build failed.' }
+          python -m pip install --only-binary=:all: psutil==7.2.2
+          if ($LASTEXITCODE) { throw 'Observer install failed.' }
+      - name: Run paired Windows resource trials
+        shell: pwsh
+        run: ./ci/compare-generator-load.ps1
