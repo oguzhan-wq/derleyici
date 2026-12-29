@@ -25,6 +25,7 @@ if (!$ninja) {
 }
 $env:CC=$compiler.Source
 $env:CXX=$compiler.Source
+$env:TEZGAH_EXPECT_CXX=$compiler.Source
 $env:PYTHONUTF8='1'
 $rpt=Join-Path $PWD 'generator-times.txt'
 foreach ($g in @('Visual Studio 17 2022','Ninja','Ninja','Visual Studio 17 2022')) {
