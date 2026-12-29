@@ -37,6 +37,8 @@ jobs:
         run: python -u ci/check_builds.py
       - name: Cancel a running build through the release EXE
         shell: pwsh
+        env:
+          PYTHONUTF8: '1'
         run: python -u ci/check_cancel.py
       - name: Measure real incremental C++ builds
         shell: pwsh
