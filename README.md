@@ -5,7 +5,7 @@ Rust ile yazılmış yerel Windows derleme konsolu. Bir kaynak klasörü veya ZI
 **Mevcut araçlara dayanır:** Cargo, PyInstaller, Node SEA, CMake ve Android Gradle Wrapper. **Hızlı Deneme** desteklenen profillerde ayrı test çıktısı verir. Yeni türler için ayrı komut ve argümanlardan oluşan `tezgah.json` profili tanımlanabilir. İlk çalıştırmada bağımlılık çözümü ve SDK/araç kurulumu zaman alabilir. Hatalı kaynak otomatik değiştirilmez.
 
 - [Hızlı başlangıç ve araç gereksinimleri](BASLA.md)
-- [Mimari](docs/MIMARI.md), [profil ayarları](docs/PROFILLER.md) ve [hız ölçümleri](docs/HIZ.md)
+- [Mimari](docs/MIMARI.md), [profil ayarları](docs/PROFILLER.md) ve [hız ölçümleri](docs/HIZ.md) ve [Windows tek EXE ölçüm protokolü](docs/WINDOWS-EXE-OLCUMU.md)
 - [Örnek projeler](ornekler) ve [ölçüm betikleri](olcum)
 - [Doğrulanmış Windows kurulum çıktıları](../../actions)
 

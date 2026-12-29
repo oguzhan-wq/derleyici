@@ -7,3 +7,11 @@ python olcum/sqlite-profilleri.py /tam/yol/tezgah /tam/yol/sqlite-amalgamation-3
 ```
 
 CMake, C derleyicisi ve Python gerekir. Betik iki ayrı geçici proje oluşturur, tezgah build'i çalıştırır, üretilen her ikiliyi üç kez koşturur ve bilinen bir SQL toplamıyla sonucu denetler. Temiz derleme süresi, sonuç boyutu ve çalışan uygulamanın süre medyanı ayrı raporlanır. Ölçüm sırasının etkisini kontrol etmek için ikinci çalıştırmada `--first standard` seçilebilir. Debug çıktısı, release çıktısıyla aynı hız veya boyuta sahip olmak zorunda değildir. Ölçüm yalnızca bu iş yükü içindir.
+
+## 1, 2 ve 4 derleme işçisini karşılaştırma
+
+```text
+python olcum/isci-butcesi.py /tam/yol/tezgah --units 48 --rounds 2 --workers 1 2 4
+```
+
+Python ortamında psutil kurulu olmalı. Her senaryo ayrı temiz CMake projesinde aynı kaynağı derler ve aynı sonucu aldığına bakar. İkinci tur sıra tersine çevrilir. Duvar süresi ile örneklenmiş süreç ağacı RSS ve CPU toplamı ayrı raporlanır. Daha fazla işçi her koşulda daha hızlı değildir; amaç hız ve bellek arasındaki takası görünür kılmaktır.

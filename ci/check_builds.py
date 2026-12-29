@@ -197,13 +197,22 @@ def desktop(cli, *, native_only=False):
                 require(not (denied / ".tezgah").exists() and not list(denied.rglob("*.exe")),
                         f"Uyumsuz Hızlı mod isteği dosya üretti: {name}")
         rows = []
+        standard_outputs = {}
+
+        def keep_standard(name, path):
+            fingerprint = verify_mode_executable(name, "standard", path)
+            standard_outputs[name] = path, fingerprint
+            return fingerprint
+
         for name in cases:
-            rows.append(pair(cli, root / name, lambda path: verify_mode_executable(name, "standard", path)))
+            rows.append(pair(cli, root / name, lambda path: keep_standard(name, path)))
         for name in native_cases:
             rows.append(pair(cli, root / name, lambda path: verify_mode_executable(name, "quick", path), mode="quick"))
         if not native_only:
             rows.append(pair(cli, root / "python-merhaba", verify_application_directory,
                              mode="quick", artifact_type="application-directory"))
+        require(all(path.is_file() and sha256(path) == digest for path, digest in standard_outputs.values()),
+                "Hızlı derleme önceki Standart çıktıyı bozdu.")
         run_cli(cli, archive, "plan")
         binary, ms = run_cli(cli, archive, "build", trusted=True, expected_mode="standard")
         require(sha256(archive) == archive_digest and not binary.is_relative_to(project),

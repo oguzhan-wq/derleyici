@@ -15,3 +15,21 @@ Buradaki sonuçlar aynı çıktı türünü kıyaslar. PyInstaller’ın kendi a
 ## Kullanıcı verisi
 
 Ölçüm sentetik ve atılabilir örnekle yapılır. Kişisel projeler, özel kaynaklar, şifreler ve okul verileri bu herkese açık depoya eklenmez. Gerçek projede tekrarlamak istersen kaynak ve loglar kendi bilgisayarında kalmalı; yalnızca süre ve cihaz bilgisi paylaşmak yeterlidir.
+
+## 0.3 Windows referansı
+
+[İki karşıt sırada yapılan Windows ölçümü](https://github.com/oguzhan-wq/derleyici/actions/runs/52554542369) Excel ve PNG üreten 12 çalıştırılabilir paket denedi. PyInstaller 6.22.3 ve Python 3.12.10 kullanıldı.
+
+| Durum | Doğrudan | Tezgâh Standart | Doğrudan / Tezgâh tepe RSS |
+|---|---:|---:|---:|
+| Temiz | 10,04 sn | 9,39 sn | 129,2 / 133,0 MiB |
+| Değişiklik yok | 0,57 sn | 0,61 sn | 77,0 / 80,4 MiB |
+| Yardımcı modül değişti | 9,39 sn | 9,48 sn | 126,8 / 131,5 MiB |
+
+Bu ölçümde sarmalayıcı, aynı PyInstaller ayarlarında tutarlı bir hız üstünlüğü göstermedi. Değişikliksiz tekrarın ana kazancı PyInstaller ara dosyalarından geliyor.
+
+## 0.4 güncellik ve ZIP tekrar modu
+
+Klasör derlemeleri, Python kaynaklarının içeriğine ve kullanılan ortam/ara dosya bilgilerine bakar. Dosya boyutu ve değiştirme zamanı eski hâliyle aynı kalsa bile kaynak değişmişse önceki PyInstaller ara çalışması yeni sonuç için kullanılamaz. Eski yayımlanmış dosyalar yerinde kalır. Ara dosya denetimi bozulursa geçersiz ara çalışma ayrı tutulur; sınırsız dosya taraması yapılmaz. Proje taraması 512 MiB/100.000 öğe, ara dosya taraması 2 GiB/65.536 öğe ile sınırlıdır; statik Python analizinin göremediği dinamik eklenti ve dış kod senaryoları yine proje paketleme ayarı gerektirebilir.
+
+`--reuse-zip` yalnızca güvenilen Python ZIP’leri için açık bir tercihtir. ZIP32 tek disk biçimi, kaynak ve açılan içerik için 512 MiB, dosya başına 128 MiB, arşiv başına 20.000 giriş sınırı uygulanır. İlk kullanımda yeni çalışma alanı oluşturulur; aynı ZIP içeriğinin sonraki derlemesi kaynaklar ve ara dosyalar doğrulandığı sürece alanı tekrar kullanır. ZIP değişirse yeni alan açılır. Bu işleyiş yeniden derlemeyi atlamaz ve orijinal ZIP’i değiştirmez.

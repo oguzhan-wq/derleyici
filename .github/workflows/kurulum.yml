@@ -26,10 +26,14 @@ jobs:
           if ($LASTEXITCODE) { throw 'Rust kurulumu başarısız.' }
           cargo +stable test --locked
           if ($LASTEXITCODE) { throw 'Testler başarısız.' }
-          cargo +stable build --release --locked --bins
-          if ($LASTEXITCODE) { throw 'Rust derlemesi başarısız.' }
+          ./ci/link_windows_resources.ps1
           python -m pip install 'PyInstaller>=6.12,<7'
           if ($LASTEXITCODE) { throw 'PyInstaller kurulmadı.' }
+          $env:PYTHONUTF8 = '1'
+          cargo +stable test --locked --test cli python_zip_real_packages -- --ignored --nocapture
+          if ($LASTEXITCODE) { throw 'Gerçek ZIP paketleme testi başarısız.' }
+          cargo +stable test --locked --test python_source_fingerprint -- --ignored --nocapture
+          if ($LASTEXITCODE) { throw 'Python kaynak güncelliği testi başarısız.' }
       - name: Build, time and run real Windows outputs twice
         shell: pwsh
         env:
@@ -50,7 +54,7 @@ jobs:
         run: ./ci/windows-smoke.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: Tezgah-0.3.0-Windows-x64
+          name: Tezgah-0.4.0-Windows-x64
           path: teslim/
           if-no-files-found: error
           retention-days: 30

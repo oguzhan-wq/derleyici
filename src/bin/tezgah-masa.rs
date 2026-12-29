@@ -29,6 +29,15 @@ mod runner {
     // The index is the requested worker count. Zero keeps the CLI's
     // adaptive default; this is parallelism, not an OS CPU percentage cap.
     pub const WORKERS: [&str; 3] = ["Otomatik", "1 işçi (en az)", "2 işçi"];
+
+    // Fit the minimum window into the actual work area, even on 720p
+    // displays with Windows text scaling. The taskbar must not hide Stop.
+    pub const MIN_WINDOW: (i32, i32) = (676, 542);
+    pub fn fit_dpi(dpi: i32, width: i32, height: i32) -> i32 {
+        dpi.min(width.saturating_mul(96) / MIN_WINDOW.0)
+            .min(height.saturating_mul(96) / MIN_WINDOW.1)
+            .clamp(72, 768)
+    }
     pub const PROFILES: [(&str, &str); 7] = [
         ("auto", "Otomatik algıla"),
         ("rust", "Rust  /  Cargo"),
@@ -66,12 +75,25 @@ mod runner {
             && !unsafe_display(s)
             && ![r"\\", "//", r"\/", r"/\"].iter().any(|p| s.starts_with(p))
     }
-    pub fn source(raw: &str) -> Result<PathBuf, String> {
+    fn unquote(raw: &str) -> &str {
         let value = raw.trim();
-        let value = value
+        value
             .strip_prefix('"')
             .and_then(|v| v.strip_suffix('"'))
-            .unwrap_or(value);
+            .unwrap_or(value)
+    }
+    // EN_CHANGE runs on every keystroke. Don't touch the filesystem just
+    // to update a control: source() and the CLI check the real input later.
+    pub fn zip_candidate(raw: &str, profile: &str) -> bool {
+        let path = Path::new(unquote(raw));
+        matches!(profile, "auto" | "python")
+            && local_path(path)
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    }
+    pub fn source(raw: &str) -> Result<PathBuf, String> {
+        let value = unquote(raw);
         if value.is_empty() {
             return Err("Önce bir proje klasörü, proje dosyası veya ZIP seçin.".into());
         }
@@ -152,7 +174,204 @@ mod runner {
     }
     pub enum Event {
         Output(String),
+        Metrics(Metrics),
         Done(Result<Completion, String>),
+    }
+
+    // The only source of exportable diagnostics is the structured protocol.
+    // No raw messages, commands, project paths or filenames enter this type.
+    #[derive(Default, Debug, Clone, PartialEq, Eq)]
+    pub struct Metrics {
+        stages: Vec<(&'static str, u64)>,
+        omitted: bool,
+        engine_ms: Option<u64>,
+        code: Option<i32>,
+    }
+
+    impl Metrics {
+        fn stage(&mut self, raw: Option<&str>, ms: u64) {
+            const KNOWN: &[&str] = &[
+                "CMake yapılandırma",
+                "CMake derleme",
+                "Cargo derleme",
+                "Python ortamı",
+                "Python sözdizimi",
+                "Python paketleme",
+                "Node sözdizimi",
+                "Node paketleme",
+                "Node birleştirme",
+                "Gradle paketleme",
+                "Özel derleme",
+            ];
+            if self.stages.len() >= 32 {
+                self.omitted = true;
+                return;
+            }
+            let label = match raw {
+                Some("import") => "Arşiv hazırlığı",
+                Some("verify") => "Çıktı doğrulama",
+                _ => KNOWN
+                    .iter()
+                    .copied()
+                    .find(|v| Some(*v) == raw)
+                    .unwrap_or("Diğer aşama"),
+            };
+            self.stages.push((label, ms));
+        }
+    }
+
+    // Matches Windows SYSTEMTIME. Use local wall time only as a label;
+    // elapsed durations come from monotonic clocks, not wall-clock subtraction.
+    #[repr(C)]
+    #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct LocalTime {
+        year: u16,
+        month: u16,
+        weekday: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        millis: u16,
+    }
+    impl std::fmt::Display for LocalTime {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "{:02}.{:02}.{:04} {:02}:{:02}:{:02},{:03}",
+                self.day, self.month, self.year, self.hour, self.minute, self.second, self.millis
+            )
+        }
+    }
+
+    #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Selection {
+        pub profile: usize,
+        pub workers: usize,
+        pub mode: Mode,
+        pub reuse_zip: bool,
+    }
+    impl Selection {
+        pub fn new(profile: usize, workers: usize, mode: Mode) -> Self {
+            Self {
+                profile,
+                workers,
+                mode,
+                reuse_zip: false,
+            }
+        }
+    }
+
+    pub struct BuildStats {
+        pub selection: Selection,
+        pub started: LocalTime,
+        pub ended: LocalTime,
+        pub elapsed_ms: u128,
+        pub metrics: Metrics,
+    }
+
+    impl BuildStats {
+        fn redacted(&self, result: &Result<Completion, String>) -> String {
+            use std::fmt::Write;
+            let mut report = format!(
+                "Tezgâh {} | Derleme raporu\r\nBaşlangıç (yerel): {}\r\nBitiş (yerel): {}\r\nSeçilen profil: {}\r\nDerleme türü: {}\r\nParalel iş tercihi: {}\r\nPython ZIP çalışma alanı tercihi: {}\r\n",
+                env!("CARGO_PKG_VERSION"), self.started, self.ended,
+                PROFILES.get(self.selection.profile).map_or("Belirsiz", |p| p.1),
+                self.selection.mode.label(), WORKERS.get(self.selection.workers).copied().unwrap_or("Belirsiz"),
+                if self.selection.reuse_zip { "Yeniden kullan" } else { "Kapalı" }
+            );
+            match result {
+                Ok(Completion::Finished(Some(out))) => {
+                    let unit = if out.kind == ArtifactKind::ApplicationDirectory {
+                        "uygulama klasörü"
+                    } else {
+                        "dosya"
+                    };
+                    let _ = write!(
+                        report,
+                        "Sonuç: Başarılı | {} {unit} doğrulandı\r\n",
+                        out.paths.len()
+                    );
+                    if let Some(ms) = self.metrics.engine_ms {
+                        let _ = write!(report, "Derleme motoru: {ms} ms\r\n");
+                    }
+                }
+                Ok(Completion::Canceled) => {
+                    report.push_str("Sonuç: Durduruldu | Yeni çıktı yok\r\n")
+                }
+                _ => report.push_str("Sonuç: Başarısız | Doğrulanmış yeni çıktı yok\r\n"),
+            }
+            if let Some(code) = self.metrics.code {
+                let _ = write!(report, "Çıkış kodu: {code}\r\n");
+            }
+            let _ = write!(report, "Pencerede geçen süre: {} ms\r\n", self.elapsed_ms);
+            for (name, ms) in &self.metrics.stages {
+                let _ = write!(report, "{name}: {ms} ms\r\n");
+            }
+            if self.metrics.omitted {
+                report.push_str("Yalnız ilk 32 aşama gösterildi.\r\n");
+            }
+            report
+        }
+    }
+
+    // Only a single in-memory receipt, scoped to the selected source.
+    // A previous path may have been overwritten by a later failed build,
+    // so that receipt is descriptive only, never a target for Reveal.
+    #[derive(Default)]
+    pub struct History {
+        current: Option<Artifacts>,
+        receipt: Option<String>,
+        pub report: Option<String>,
+    }
+    impl History {
+        pub fn clear(&mut self, changed_source: bool) {
+            self.current = None;
+            self.report = None;
+            if changed_source {
+                self.receipt = None;
+            }
+        }
+        pub fn current(&self) -> Option<&Artifacts> {
+            self.current.as_ref()
+        }
+        pub fn previous(&self) -> Option<&str> {
+            if self.current.is_none() && self.report.is_some() {
+                self.receipt.as_deref()
+            } else {
+                None
+            }
+        }
+        pub fn record(&mut self, stats: &BuildStats, result: &Result<Completion, String>) {
+            self.clear(false);
+            self.report = Some(stats.redacted(result));
+            if let Ok(Completion::Finished(Some(out))) = result {
+                use std::fmt::Write;
+                let unit = if out.kind == ArtifactKind::ApplicationDirectory {
+                    "uygulama klasörü"
+                } else {
+                    "dosya"
+                };
+                let mut receipt = format!(
+                    "ÖNCEKİ BAŞARI  |  Bu çalıştırmanın sonucu değil.\r\n\r\n{} (yerel)\r\n{}  •  {} {unit}\r\n\r\n",
+                    stats.ended, out.mode.label(), out.paths.len()
+                );
+                for path in out.paths.iter().take(5) {
+                    let path = path.to_string_lossy();
+                    if path.chars().count() <= 230 {
+                        let _ = write!(receipt, "{path}\r\n");
+                    } else {
+                        receipt.push_str("(Çıktı yolu bu kayıt için çok uzun.)\r\n");
+                    }
+                }
+                if out.paths.len() > 5 {
+                    receipt.push_str("Yalnız ilk 5 yol gösterildi.\r\n");
+                }
+                receipt.push_str("\r\nBu yollar değişmiş veya silinmiş olabilir. Güncel bir çıktı için yeniden derleyin.");
+                self.receipt = Some(receipt);
+                self.current = Some(out.clone());
+            }
+        }
     }
 
     // Only the GUI creates this per-job directory. Until a user asks to
@@ -230,12 +449,16 @@ mod runner {
     pub fn arguments(
         job: Job,
         path: &Path,
-        profile: usize,
-        workers: usize,
-        mode: Mode,
+        selection: Selection,
         trust: bool,
         cancel: Option<&CancelFile>,
     ) -> Result<Vec<OsString>, String> {
+        let Selection {
+            profile,
+            workers,
+            mode,
+            reuse_zip,
+        } = selection;
         if job == Job::Doctor {
             return Ok(vec!["doctor".into(), "--json".into()]);
         }
@@ -270,6 +493,12 @@ mod runner {
             a.push("--jobs".into());
             a.push(workers.to_string().into());
         }
+        if reuse_zip {
+            if !zip_candidate(&path.to_string_lossy(), p) || !path.is_file() {
+                return Err("Çalışma alanı yalnızca Python ZIP dosyaları için korunabilir.".into());
+            }
+            a.push("--reuse-zip".into());
+        }
         a.push("--mode".into());
         a.push(mode.cli().into());
         a.push("--json".into());
@@ -282,6 +511,7 @@ mod runner {
         #[serde(default)]
         outputs: Vec<PathBuf>,
         elapsed_ms: Option<u64>,
+        stage: Option<String>,
         mode: Option<Mode>,
         artifact_type: Option<ArtifactKind>,
     }
@@ -291,10 +521,16 @@ mod runner {
         outputs: Option<Artifacts>,
         error: Option<String>,
         canceled: bool,
+        metrics: Metrics,
     }
 
     impl Summary {
         fn record(&mut self, row: Record) -> String {
+            if row.kind == "timing" {
+                if let Some(ms) = row.elapsed_ms {
+                    self.metrics.stage(row.stage.as_deref(), ms);
+                }
+            }
             match row.kind.as_str() {
                 "result" => {
                     if self.canceled {
@@ -320,6 +556,7 @@ mod runner {
                             Some("Bu derleme için çıktı biçimi beklenenle eşleşmedi.".into());
                         return "Çıktı türü doğrulanamadı.".into();
                     }
+                    self.metrics.engine_ms = row.elapsed_ms;
                     self.outputs = Some(Artifacts {
                         mode,
                         kind,
@@ -477,13 +714,17 @@ mod runner {
         let stderr = c.stderr.take().ok_or("Hata çıkışı yok.")?;
         let tx2 = tx.clone();
         let bg = thread::spawn(move || stream(stderr, tx2, false));
-        let out = stream(stdout, tx, true);
+        let out = stream(stdout, tx.clone(), true);
         let status = c.wait().map_err(|e| format!("İşlem beklenemedi: {e}"))?;
         let err = bg
             .join()
             .map_err(|_| "Günlük okuma iş parçacığı sonlandı.")?;
-        let report = out.map_err(|e| format!("Günlük okunamadı: {e}"))?;
+        let mut report = out.map_err(|e| format!("Günlük okunamadı: {e}"))?;
         err.map_err(|e| format!("Hata günlüğü okunamadı: {e}"))?;
+        if build.is_some() {
+            report.metrics.code = status.code();
+            let _ = tx.send(Event::Metrics(std::mem::take(&mut report.metrics)));
+        }
         report.finish(status.success(), status.code(), build, status)
     }
 
@@ -685,6 +926,18 @@ mod runner {
                 .is_err());
         }
 
+        #[cfg(unix)]
+        #[test]
+        fn cli_exit_code_is_forwarded_even_on_an_early_failure() {
+            let (tx, rx) = sync_channel(4);
+            let result = execute("/usr/bin/false".into(), vec!["build".into()], tx);
+            assert!(result.is_err());
+            let Event::Metrics(measured) = rx.recv().unwrap() else {
+                panic!("Ölçümler eksik")
+            };
+            assert_eq!(measured.code, Some(1));
+            assert!(measured.engine_ms.is_none() && measured.stages.is_empty());
+        }
         #[test]
         fn timings_read_structured_milliseconds_only() {
             let short = json!({"kind":"timing","message":"Girdi denetimi","elapsed_ms":73});
@@ -699,6 +952,200 @@ mod runner {
             assert!(result
                 .finish(true, Some(0), Some(Mode::Standard), 0)
                 .is_err());
+        }
+
+        fn stats(selection: Selection, metrics: Metrics) -> BuildStats {
+            let started = LocalTime {
+                year: 2026,
+                month: 12,
+                day: 29,
+                hour: 18,
+                minute: 1,
+                second: 8,
+                millis: 7,
+                ..LocalTime::default()
+            };
+            BuildStats {
+                selection,
+                started,
+                ended: LocalTime {
+                    millis: 47,
+                    ..started
+                },
+                elapsed_ms: 40,
+                metrics,
+            }
+        }
+
+        #[test]
+        fn export_uses_just_allowlisted_fields_not_messages_paths_or_stderr() {
+            let (record, paths) = example();
+            let timings = [
+                json!({"kind":"timing","message":"SecretCommand", "stage":"import","elapsed_ms":2}),
+                json!({"kind":"timing","message":"SecretModule", "stage":"Python ortamı","elapsed_ms":10}),
+                json!({"kind":"timing","message":"SecretPath", "stage":"Python paketleme","elapsed_ms":14}),
+                json!({"kind":"timing","message":"SecretValue", "stage":"SecretStage\r\nPath", "elapsed_ms":1}),
+                json!({"kind":"timing","message":"SecretName", "stage":"verify","elapsed_ms":1}),
+                json!({"kind":"log","message":r#"{"kind":"timing","stage":"verify","elapsed_ms":99999}"#}),
+            ];
+            let text = timings
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(parse(&text, false).0.metrics, Metrics::default());
+            let (mut summary, _) = parse(&format!("{text}\n{record}"), true);
+            summary.metrics.code = Some(0);
+            let measured = std::mem::take(&mut summary.metrics);
+            let mut selection = Selection::new(2, 1, Mode::Standard);
+            selection.reuse_zip = true;
+            let job = stats(selection, measured);
+            let result = summary.finish(true, Some(0), Some(Mode::Standard), 0);
+            let report = job.redacted(&result);
+            for key in [
+                "29.12.2026 18:01:08,007",
+                "29.12.2026 18:01:08,047",
+                "Standart",
+                "1 işçi",
+                "Python  /  PyInstaller",
+                "Yeniden kullan",
+                "Başarılı | 2 dosya",
+                "Çıkış kodu: 0",
+                "Arşiv hazırlığı: 2 ms",
+                "Python ortamı: 10 ms",
+                "Python paketleme: 14 ms",
+                "Diğer aşama: 1 ms",
+                "Çıktı doğrulama: 1 ms",
+                "Derleme motoru: 28 ms",
+                "Pencerede geçen süre: 40 ms",
+            ] {
+                assert!(report.contains(key), "{key} yok: {report}");
+            }
+            assert!(!report.contains("Secret") && !report.contains("99999"));
+            assert!(!report.replace("\r\n", "").contains(['\r', '\n']));
+            for path in paths {
+                assert!(!report.contains(path.file_name().unwrap().to_str().unwrap()));
+            }
+        }
+
+        #[test]
+        fn failed_or_canceled_run_has_a_separate_read_only_prior_record() {
+            let (record, paths) = example();
+            let mut history = History::default();
+            let (summary, _) = parse(&record, true);
+            let first = stats(Selection::default(), summary.metrics.clone());
+            let ok = summary.finish(true, Some(0), Some(Mode::Standard), 0);
+            history.record(&first, &ok);
+            assert_eq!(history.current().unwrap().paths, paths);
+            assert!(history.previous().is_none());
+            history.clear(false);
+            assert!(history.current().is_none() && history.report.is_none());
+            assert!(history.previous().is_none());
+
+            let mut last = stats(Selection::new(2, 0, Mode::Quick), Metrics::default());
+            last.ended.minute = 42;
+            last.metrics.code = Some(1);
+            last.metrics.engine_ms = Some(99); // result row before a failed exit cannot prove success
+            history.record(&last, &Err("Secret error".into()));
+            assert!(history.current().is_none());
+            let prior = history.previous().unwrap().to_owned();
+            for label in [
+                "ÖNCEKİ BAŞARI",
+                "Bu çalıştırmanın sonucu değil",
+                "ödev & not.exe",
+                "18:01:08",
+                "Standart",
+            ] {
+                assert!(prior.contains(label));
+            }
+            let failure = history.report.as_ref().unwrap();
+            assert!(
+                failure.contains("18:42:08")
+                    && failure.contains("Başarısız")
+                    && failure.contains("Hızlı deneme")
+            );
+            for old in ["Secret", "ödev", "İkinci", "Standart", "Derleme motoru:"] {
+                assert!(!failure.contains(old));
+            }
+            last.metrics.code = Some(130);
+            history.record(&last, &Ok(Completion::Canceled));
+            assert!(history.current().is_none());
+            assert_eq!(history.previous(), Some(prior.as_str()));
+            assert!(history.report.as_ref().unwrap().contains("Durduruldu"));
+            history.clear(true);
+            history.record(&last, &Err("Farklı proje".into()));
+            assert!(history.previous().is_none() && history.current().is_none());
+        }
+
+        #[test]
+        fn stage_export_is_bounded_and_quick_directory_replaces_older_receipt() {
+            let mut metrics = Metrics::default();
+            for n in 0..40 {
+                metrics.stage(Some("Özel derleme"), n);
+            }
+            let latest = stats(Selection::new(2, 0, Mode::Quick), metrics);
+            let mut history = History::default();
+            let previous =
+                parse(&example().0, true)
+                    .0
+                    .finish(true, Some(0), Some(Mode::Standard), 0);
+            history.record(&stats(Selection::default(), Metrics::default()), &previous);
+            let directory = Artifacts {
+                mode: Mode::Quick,
+                kind: ArtifactKind::ApplicationDirectory,
+                paths: vec![std::env::temp_dir().join("DenemeNotları")],
+            };
+            history.record(&latest, &Ok(Completion::Finished(Some(directory.clone()))));
+            assert_eq!(history.current(), Some(&directory));
+            let report = history.report.as_ref().unwrap();
+            assert_eq!(report.matches("Özel derleme:").count(), 32);
+            assert!(report.contains("Yalnız ilk 32") && report.contains("1 uygulama klasörü"));
+            assert!(!report.contains("DenemeNotları"));
+            history.record(&latest, &Ok(Completion::Canceled));
+            let receipt = history.previous().unwrap();
+            assert!(receipt.contains("DenemeNotları") && !receipt.contains("ödev"));
+        }
+
+        #[test]
+        fn reuse_is_explicit_python_zip_only_and_keeps_the_trust_gate() {
+            let tmp = CancelFile::reserve().unwrap();
+            let dir = tmp.dir.join("klasör.zip");
+            fs::create_dir(&dir).unwrap();
+            let zip = tmp.dir.join("Ödev & deneme.ZIP");
+            fs::write(&zip, b"PK").unwrap();
+            let quoted = format!("  \"{}\"  ", zip.display());
+            assert!(zip_candidate(&quoted, "auto"));
+            assert!(!zip_candidate(&quoted, "rust"));
+            assert!(!zip_candidate(r"\\paylasim\veri.zip", "python"));
+            assert!(!zip_candidate("goreli.zip", "python"));
+            assert!(!zip_candidate(&tmp.dir.to_string_lossy(), "python"));
+            for (profile, (key, _)) in PROFILES.iter().enumerate() {
+                for mode in MODES {
+                    let mut s = Selection::new(profile, 0, mode);
+                    if let Ok(args) = arguments(Job::Plan, &zip, s, false, None) {
+                        assert!(!args.iter().any(|v| v == "--reuse-zip"));
+                    }
+                    s.reuse_zip = true;
+                    assert!(arguments(Job::Build, &zip, s, false, None).is_err());
+                    assert!(arguments(Job::Build, &dir, s, true, None).is_err());
+                    assert_eq!(
+                        arguments(Job::Doctor, &zip, s, false, None).unwrap(),
+                        ["doctor", "--json"]
+                    );
+                    for job in [Job::Plan, Job::Build] {
+                        let args = arguments(job, &zip, s, job == Job::Build, None);
+                        if matches!(*key, "auto" | "python") {
+                            let args = args.unwrap();
+                            assert_eq!(args.iter().filter(|v| *v == "--reuse-zip").count(), 1);
+                            assert_eq!(args.iter().any(|v| v == "--trusted"), job == Job::Build);
+                        } else {
+                            assert!(args.is_err());
+                        }
+                    }
+                }
+            }
+            fs::remove_file(zip).unwrap();
+            fs::remove_dir(dir).unwrap();
         }
 
         #[test]
@@ -726,16 +1173,16 @@ mod runner {
             let cancel = CancelFile::reserve().unwrap();
             let path = Path::new(r"C:\Benim Projem");
             let args =
-                arguments(Job::Build, path, 0, 0, Mode::Standard, true, Some(&cancel)).unwrap();
+                arguments(Job::Build, path, Selection::default(), true, Some(&cancel)).unwrap();
             let i = args.iter().position(|a| a == "--cancel-file").unwrap();
             assert_eq!(args[i + 1], cancel.path.as_os_str());
             assert!(!cancel.path.exists());
             assert!(
-                arguments(Job::Build, path, 0, 0, Mode::Standard, false, Some(&cancel)).is_err()
+                arguments(Job::Build, path, Selection::default(), false, Some(&cancel)).is_err()
             );
             for job in [Job::Plan, Job::Doctor] {
                 assert!(
-                    !arguments(job, path, 0, 0, Mode::Standard, false, Some(&cancel))
+                    !arguments(job, path, Selection::default(), false, Some(&cancel))
                         .unwrap()
                         .iter()
                         .any(|a| a == "--cancel-file")
@@ -860,6 +1307,7 @@ mod gui {
     #[link(name = "user32")]
     extern "system" {
         fn RegisterClassW(c: *const Wc) -> u16;
+        fn UnregisterClassW(name: P, instance: H) -> i32;
         fn CreateWindowExW(
             ex: u32,
             class: P,
@@ -895,6 +1343,8 @@ mod gui {
         fn GetKeyState(key: i32) -> i16;
         fn OpenClipboard(h: H) -> i32;
         fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(kind: u32, handle: H) -> H;
         fn GetClipboardData(kind: u32) -> H;
         fn CreatePopupMenu() -> H;
         fn DestroyMenu(menu: H) -> i32;
@@ -956,8 +1406,11 @@ mod gui {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(s: P) -> H;
+        fn GetLocalTime(time: *mut LocalTime);
+        fn GlobalAlloc(flags: u32, bytes: usize) -> H;
+        fn GlobalFree(handle: H) -> H;
         fn GlobalSize(handle: H) -> usize;
-        fn GlobalLock(handle: H) -> *const u16;
+        fn GlobalLock(handle: H) -> *mut u16;
         fn GlobalUnlock(handle: H) -> i32;
     }
     #[link(name = "shell32")]
@@ -1001,6 +1454,9 @@ mod gui {
     const MODE_LABEL: i32 = 118;
     const MODE: i32 = 119;
     const MODE_HINT: i32 = 120;
+    const REPORT: i32 = 121;
+    const PREVIOUS: i32 = 122;
+    const REUSE: i32 = 123;
     const INK: u32 = 0x292821;
     const MUTED: u32 = 0x696960;
     const TEAL: u32 = 0x655007;
@@ -1010,14 +1466,16 @@ mod gui {
     const COPPER: u32 = 0x286ecb;
     const INVERSE: u32 = 0xeef6ee;
     const DARK: u32 = 0x282620;
-    const BUTTONS: [i32; 10] = [
-        PATH, PASTE, DIR, ARCHIVE, PROFILE, JOBS, MODE, PLAN, BUILD, DOCTOR,
+    const BUTTONS: [i32; 11] = [
+        PATH, PASTE, DIR, ARCHIVE, PROFILE, JOBS, MODE, PLAN, BUILD, DOCTOR, REUSE,
     ];
     struct Running {
         channel: Receiver<Event>,
         start: Instant,
         job: Job,
-        mode: Mode,
+        started: LocalTime,
+        selection: Selection,
+        metrics: Metrics,
         label: &'static str,
         seconds: u64,
         cancel: Option<CancelFile>,
@@ -1033,11 +1491,16 @@ mod gui {
     static BRUSH:Cell<[H;3]>=const{Cell::new([0;3])};
     static TASK:RefCell<Option<Running>>=const{RefCell::new(None)};
     static BUSY:Cell<bool>=const{Cell::new(false)};
-    static OUTPUTS:RefCell<Option<Artifacts>>=const{RefCell::new(None)};
+    static HISTORY:RefCell<History>=RefCell::new(History::default());
     static FAILURE:Cell<bool>=const{Cell::new(false)};
     }
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
+    }
+    unsafe fn local_time() -> LocalTime {
+        let mut now = LocalTime::default();
+        GetLocalTime(&mut now);
+        now
     }
     fn dp(n: i32) -> i32 {
         (n * SCALE.with(|x| x.get()) + 48) / 96
@@ -1124,15 +1587,24 @@ mod gui {
     }
     unsafe fn update_actions(h: H) {
         let (mode, profile) = chosen(h);
-        let ready =
-            !busy() && mode.supported(profile) && !get(GetDlgItem(h, PATH)).trim().is_empty();
+        let source = get(GetDlgItem(h, PATH));
+        let ready = !busy() && mode.supported(profile) && !source.trim().is_empty();
+        let zip = zip_candidate(&source, profile);
+        let toggle = GetDlgItem(h, REUSE);
+        if !zip {
+            SendMessageW(toggle, 0xf1, 0, 0); // BM_SETCHECK
+        }
+        ShowWindow(toggle, if zip { 8 } else { 0 });
         for id in [PLAN, BUILD] {
             EnableWindow(GetDlgItem(h, id), ready as i32);
         }
+        let reuse = zip && SendMessageW(toggle, 0xf0, 0, 0) == 1;
         let hint = match (mode, profile) {
+            (Mode::Standard, _) if reuse => "Aynı ZIP denetlenir. Yalnız Python, tek EXE.",
+            (Mode::Quick, _) if reuse => "Yalnız Python. Deneme klasörü, tek EXE değil.",
             (Mode::Standard, _) => "Normal paketleme. Sonuç, seçili profile göre hazırlanır.",
-            (Mode::Quick, "node" | "custom") => "Bu profilde hızlı deneme yok. Standartı seçin.",
-            (Mode::Quick, "rust" | "cmake") => "Debug derlemesi. Dağıtım için Standartı seçin.",
+            (Mode::Quick, "node" | "custom") => "Hızlı deneme yok. Standart modu seçin.",
+            (Mode::Quick, "rust" | "cmake") => "Debug derlemesi. Dağıtım için standart modu seçin.",
             (Mode::Quick, "android") => "Debug APK; standart debug ise ek hız beklemeyin.",
             (Mode::Quick, "python") => "Deneme için uygulama klasörü; tek EXE değil.",
             (Mode::Quick, _) => "Debug veya uygulama klasörü. Dağıtım için değil.",
@@ -1144,7 +1616,16 @@ mod gui {
                 .is_some_and(|j| j.cancel.is_some() && !j.pending())
         });
         EnableWindow(GetDlgItem(h, STOP), stop as i32);
-        let (show, label) = OUTPUTS.with(|slot| match slot.borrow().as_ref() {
+        let (report, previous) = HISTORY.with(|slot| {
+            let history = slot.borrow();
+            (history.report.is_some(), history.previous().is_some())
+        });
+        for (id, visible) in [(REPORT, report), (PREVIOUS, previous)] {
+            let button = GetDlgItem(h, id);
+            EnableWindow(button, (!busy() && visible) as i32);
+            ShowWindow(button, if visible { 8 } else { 0 });
+        }
+        let (show, label) = HISTORY.with(|slot| match slot.borrow().current() {
             Some(out) if out.paths.len() > 1 => {
                 let prefix = if out.mode == Mode::Quick {
                     "Deneme"
@@ -1163,10 +1644,22 @@ mod gui {
         let button = GetDlgItem(h, REVEAL);
         EnableWindow(button, (!busy() && show) as i32);
         set(button, &label);
+        InvalidateRect(h, null(), 0);
     }
-    unsafe fn clear_outputs(h: H) {
-        OUTPUTS.with(|slot| *slot.borrow_mut() = None);
+    unsafe fn clear_outputs(h: H, changed_source: bool) {
+        HISTORY.with(|slot| slot.borrow_mut().clear(changed_source));
         update_actions(h);
+    }
+    unsafe fn reset_selection(h: H, id: i32) {
+        if matches!(id, PATH | PROFILE) {
+            SendMessageW(GetDlgItem(h, REUSE), 0xf1, 0, 0);
+        }
+        clear_outputs(h, id == PATH);
+        set(
+            GetDlgItem(h, LOG),
+            "Planı görmek için Ctrl+P, derlemeyi başlatmak için F5.\r\nHızlı deneme: Rust/CMake debug, Python uygulama klasörü, Android debug APK.\r\nYalnızca güvendiğiniz kaynakları onaylayın.",
+        );
+        status(h, "Hazır".into(), false);
     }
     unsafe fn log(h: H, msg: &str) {
         let e = GetDlgItem(h, LOG);
@@ -1267,13 +1760,65 @@ mod gui {
         }
     }
 
+    // Transfer only a pre-redacted report, and only on a deliberate click
+    // or keyboard command. Windows owns the HGLOBAL after a successful set.
+    unsafe fn put_clipboard(h: H, text: &str) -> Result<(), &'static str> {
+        let data = wide(text);
+        let buf = GlobalAlloc(0x42, data.len() * 2); // GMEM_MOVEABLE | GMEM_ZEROINIT
+        if buf == 0 {
+            return Err("Rapor için bellek ayrılamadı.");
+        }
+        let p = GlobalLock(buf);
+        if p.is_null() {
+            GlobalFree(buf);
+            return Err("Rapor yazılamadı.");
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+        GlobalUnlock(buf);
+        if OpenClipboard(h) == 0 {
+            GlobalFree(buf);
+            return Err("Pano kullanımda. Kısa süre sonra yeniden deneyin.");
+        }
+        let ok = EmptyClipboard() != 0 && SetClipboardData(13, buf) != 0; // CF_UNICODETEXT
+        CloseClipboard();
+        if !ok {
+            GlobalFree(buf);
+            return Err("Rapor panoya kopyalanamadı.");
+        }
+        Ok(())
+    }
+    unsafe fn copy_report(h: H) {
+        let Some(text) = HISTORY.with(|s| s.borrow().report.clone()) else {
+            return;
+        };
+        if let Err(e) = put_clipboard(h, &text) {
+            popup(h, e);
+        } else {
+            log(
+                h,
+                "\r\nRapor kopyalandı. Yollar, dosya adları ve günlük metni eklenmedi.\r\n",
+            );
+        }
+    }
+    unsafe fn show_previous(h: H) {
+        let Some(text) = HISTORY.with(|s| s.borrow().previous().map(str::to_owned)) else {
+            return;
+        };
+        MessageBoxW(
+            h,
+            wide(&text).as_ptr(),
+            wide("Tezgâh  |  Önceki doğrulama kaydı").as_ptr(),
+            0x40,
+        );
+    }
+
     // Ask Explorer to select a filesystem item by PIDL. Never run the built
     // file, pass its name as a command, or trust a path extracted from a log.
     unsafe fn reveal(h: H) {
         if busy() {
             return;
         }
-        let Some(output) = OUTPUTS.with(|slot| slot.borrow().clone()) else {
+        let Some(output) = HISTORY.with(|slot| slot.borrow().current().cloned()) else {
             return;
         };
         let items = output.paths;
@@ -1412,6 +1957,10 @@ mod gui {
         let profile = selected_index(h, PROFILE);
         let jobs = selected_index(h, JOBS);
         let (mode, profile_key) = chosen(h);
+        let mut selection = Selection::new(profile, jobs, mode);
+        selection.reuse_zip = job != Job::Doctor
+            && zip_candidate(&selected.to_string_lossy(), profile_key)
+            && SendMessageW(GetDlgItem(h, REUSE), 0xf0, 0, 0) == 1; // BM_GETCHECK
         if job != Job::Doctor && !mode.supported(profile_key) {
             popup(
                 h,
@@ -1435,7 +1984,12 @@ mod gui {
             } else {
                 ""
             };
-            let q = format!("Proje betikleri Windows hesabınızla kod çalıştırabilir ve internetten bağımlılık indirebilir.\n\nKaynak: {}\nProfil: {label}\nDerleme türü: {build_label}{note}\nParalel iş: {workers}\n\nBu kaynağa güveniyor ve derlemeyi başlatmak istiyor musunuz?",selected.display());
+            let reuse = if selection.reuse_zip {
+                "\nPython ZIP: Aynı arşivin yerel çalışma alanı denetlenip yeniden kullanılacak. Bu seçenek yalnız Python projeleri içindir."
+            } else {
+                ""
+            };
+            let q = format!("Proje betikleri Windows hesabınızla kod çalıştırabilir ve internetten bağımlılık indirebilir.\n\nKaynak: {}\nProfil: {label}\nDerleme türü: {build_label}{note}\nParalel iş: {workers}{reuse}\n\nBu kaynağa güveniyor ve derlemeyi başlatmak istiyor musunuz?",selected.display());
             if MessageBoxW(
                 h,
                 wide(&q).as_ptr(),
@@ -1460,15 +2014,7 @@ mod gui {
         } else {
             None
         };
-        let args = match arguments(
-            job,
-            &selected,
-            profile,
-            jobs,
-            mode,
-            trusted,
-            cancel.as_ref(),
-        ) {
+        let args = match arguments(job, &selected, selection, trusted, cancel.as_ref()) {
             Ok(v) => v,
             Err(e) => {
                 popup(h, &e);
@@ -1494,7 +2040,7 @@ mod gui {
             (Job::Plan, _) => "Proje inceleniyor",
             (Job::Doctor, _) => "Araçlar denetleniyor",
         };
-        if SetTimer(h, 1, 80, 0) == 0 {
+        if SetTimer(h, 1, 32, 0) == 0 {
             popup(h, "İşlem zamanlayıcısı başlatılamadı.");
             return;
         }
@@ -1504,14 +2050,16 @@ mod gui {
                 channel: rx,
                 start: Instant::now(),
                 job,
-                mode,
+                started: local_time(),
+                selection,
+                metrics: Metrics::default(),
                 label: name,
                 seconds: 0,
                 cancel,
             })
         });
         SetFocus(GetDlgItem(h, LOG));
-        clear_outputs(h);
+        clear_outputs(h, false);
         for id in BUTTONS {
             EnableWindow(GetDlgItem(h, id), 0);
         }
@@ -1575,7 +2123,8 @@ mod gui {
                         seconds % 60
                     ));
                 }
-                for _ in 0..80 {
+                // Keep one bounded UI write per tick, even on verbose builds.
+                for _ in 0..256 {
                     let result = match job.channel.try_recv() {
                         Err(TryRecvError::Empty) => break,
                         Ok(Event::Output(line)) => {
@@ -1586,6 +2135,10 @@ mod gui {
                             }
                             continue;
                         }
+                        Ok(Event::Metrics(metrics)) => {
+                            job.metrics = metrics;
+                            continue;
+                        }
                         Ok(Event::Done(v)) => v,
                         Err(TryRecvError::Disconnected) => {
                             Err("Çalışan süreçten sonuç alınamadı.".into())
@@ -1593,10 +2146,15 @@ mod gui {
                     };
                     done = Some((
                         result,
-                        job.start.elapsed().as_secs_f32(),
                         job.job,
-                        job.mode,
                         job.pending(),
+                        BuildStats {
+                            started: job.started,
+                            ended: local_time(),
+                            elapsed_ms: job.start.elapsed().as_millis(),
+                            selection: job.selection,
+                            metrics: std::mem::take(&mut job.metrics),
+                        },
                     ));
                     break;
                 }
@@ -1608,10 +2166,15 @@ mod gui {
         if let Some(msg) = elapsed {
             status(h, msg, false)
         }
-        if let Some((res, sec, job, mode, pending)) = done {
+        if let Some((res, job, pending, stats)) = done {
             KillTimer(h, 1);
             TASK.with(|v| *v.borrow_mut() = None);
             BUSY.with(|v| v.set(false));
+            let mode = stats.selection.mode;
+            let sec = stats.elapsed_ms as f64 / 1000.0;
+            if job == Job::Build {
+                HISTORY.with(|slot| slot.borrow_mut().record(&stats, &res));
+            }
             for id in BUTTONS {
                 EnableWindow(GetDlgItem(h, id), 1);
             }
@@ -1631,7 +2194,7 @@ mod gui {
                     let quick = out.mode == Mode::Quick;
                     let title = if quick {
                         let note = if out.kind == ArtifactKind::ApplicationDirectory {
-                            "Deneme klasörünü bütün olarak tutun. Tek EXE üretilmedi. Dağıtım için Standartı seçin."
+                            "Deneme klasörünü bütün olarak tutun. Tek EXE üretilmedi. Dağıtım için standart modu seçin."
                         } else {
                             "Bu çıktı deneme içindir, dağıtım için Standart derlemeyi seçin."
                         };
@@ -1640,7 +2203,6 @@ mod gui {
                     } else {
                         "Derleme tamamlandı"
                     };
-                    OUTPUTS.with(|slot| *slot.borrow_mut() = Some(out));
                     (title, false, REVEAL)
                 }
                 Ok(Completion::Finished(None)) => match job {
@@ -1650,12 +2212,14 @@ mod gui {
                     Job::Build => ("Çıktı doğrulanmadı", true, PLAN),
                 },
                 Ok(Completion::Canceled) => {
-                    clear_outputs(h);
                     log(h, "\r\nBu çalıştırma için yeni çıktı yayımlanmadı.\r\n");
                     ("Derleme durduruldu", false, BUILD)
                 }
                 Err(e) => {
                     log(h, &format!("\r\n{e}\r\n"));
+                    if job == Job::Build {
+                        log(h, "Bu çalıştırma için doğrulanmış yeni çıktı yok.\r\n");
+                    }
                     (
                         "İşlem başarısız",
                         true,
@@ -1756,13 +2320,16 @@ mod gui {
         place(JOBS, dp(45) + profile_width, 218, dp(142), dp(145));
         place(MODE_LABEL, modes_x, 190, dp(174), dp(22));
         place(MODE, modes_x, 218, dp(174), dp(125));
-        place(MODE_HINT, dp(29), 255, w - dp(335), dp(42));
+        place(MODE_HINT, dp(29), 249, w - dp(335), dp(23));
+        place(REUSE, dp(29), 273, w - dp(335), dp(24));
         place(PLAN, w - dp(286), 257, dp(109), dp(39));
         place(BUILD, w - dp(165), 257, dp(137), dp(39));
         place(LOG_LABEL, dp(28), 305, dp(160), dp(30));
         place(STATUS_LABEL, dp(190), 305, w - dp(218), dp(30));
         place(LOG, dp(43), 350, w - dp(86), b - dp(418));
         let footer = (b * 96 / SCALE.with(|x| x.get())) - 46;
+        place(REPORT, dp(28), footer, dp(155), dp(36));
+        place(PREVIOUS, dp(191), footer, dp(142), dp(36));
         place(STOP, w - dp(294), footer, dp(94), dp(36));
         place(REVEAL, w - dp(190), footer, dp(162), dp(36));
         InvalidateRect(h, null(), 0);
@@ -1809,14 +2376,16 @@ mod gui {
             rect(dp(28), dp(338), w - dp(56), (b - dp(394)).max(1)),
             DARK,
         );
-        text(
-            dc,
-            0,
-            MUTED,
-            rect(dp(29), b - dp(46), w - dp(331), dp(36)),
-            "Ctrl+P   Plan   ·   F5   Derle   ·   F8   Durdur",
-            0,
-        );
+        if HISTORY.with(|slot| slot.borrow().report.is_none()) {
+            text(
+                dc,
+                0,
+                MUTED,
+                rect(dp(29), b - dp(46), w - dp(331), dp(36)),
+                "Ctrl+P   Plan   ·   F5   Derle   ·   F8   Durdur",
+                0,
+            );
+        }
         EndPaint(h, &p);
     }
     unsafe extern "system" fn wnd(h: H, m: u32, w: usize, l: H) -> H {
@@ -1858,6 +2427,14 @@ mod gui {
                 SendMessageW(mode, 0x151, usize::MAX, dp(26) as H);
                 SendMessageW(mode, 0x14e, 0, 0);
                 label(h, MODE_HINT, "", 0x4000, 4);
+                control(
+                    h,
+                    "BUTTON",
+                    REUSE,
+                    "Python ZIP çalışma alanını yeniden kulla&n",
+                    0x3,
+                    4,
+                );
                 control(h, "BUTTON", PLAN, "&Planı gör", 0xb, 1);
                 control(h, "BUTTON", BUILD, "&Derle", 0xb, 1);
                 control(h, "BUTTON", DOCTOR, "&Araçları denetle", 0xb, 1);
@@ -1866,10 +2443,12 @@ mod gui {
                 let out = control(h, "EDIT", LOG,
                     "Dosya Gezgini’nden kopyalayıp Ctrl+V ile yapıştırın veya buraya sürükleyin.\r\n\r\nPlanı gör   Proje kodunu çalıştırmadan komutları inceler.\r\nDerle       Onayınızdan sonra projeyi çalıştırıp paketler.\r\nDurdur      Yalnızca bu penceredeki derlemeyi durdurur.\r\nParalel iş  Cargo, CMake ve Gradle için işçi sayısını belirler.\r\n\r\nYalnızca güvendiğiniz kaynakları derleyin.",
                     0x00200844, 3);
+                control(h, "BUTTON", REPORT, "Rap&oru kopyala", 0xb, 1);
+                control(h, "BUTTON", PREVIOUS, "&Önceki başarı", 0xb, 1);
                 control(h, "BUTTON", STOP, "D&urdur", 0xb, 1);
                 control(h, "BUTTON", REVEAL, "Çıktıyı göster", 0xb, 1);
                 SendMessageW(out, 0xc5, 400000, 0);
-                if (PATH..=MODE_HINT).any(|id| GetDlgItem(h, id) == 0) {
+                if (PATH..=REUSE).any(|id| GetDlgItem(h, id) == 0) {
                     return -1;
                 }
                 update_actions(h);
@@ -1886,8 +2465,8 @@ mod gui {
             0x24 => {
                 // MINMAXINFO's fourth POINT
                 let a = l as *mut i32;
-                *a.add(6) = dp(676);
-                *a.add(7) = dp(542);
+                *a.add(6) = dp(MIN_WINDOW.0);
+                *a.add(7) = dp(MIN_WINDOW.1);
                 0
             }
             0x14 => 1,
@@ -1903,7 +2482,7 @@ mod gui {
                     0
                 }
             }
-            0x133 | 0x138 => {
+            0x133 | 0x138 | 0x135 if m != 0x135 || l == GetDlgItem(h, REUSE) => {
                 let (idx, bg, ink) = if l == GetDlgItem(h, LOG) {
                     (2, DARK, INVERSE)
                 } else if l == GetDlgItem(h, STATUS_LABEL) {
@@ -1915,6 +2494,8 @@ mod gui {
                         TEAL
                     };
                     (0, PAPER, col)
+                } else if l == GetDlgItem(h, REUSE) {
+                    (0, PAPER, INK)
                 } else if l == GetDlgItem(h, LOG_LABEL)
                     || l == GetDlgItem(h, PROFILE_LABEL)
                     || l == GetDlgItem(h, JOBS_LABEL)
@@ -1942,6 +2523,9 @@ mod gui {
                         DIR => folder(h),
                         PASTE => paste(h),
                         REVEAL => reveal(h),
+                        REPORT => copy_report(h),
+                        PREVIOUS => show_previous(h),
+                        REUSE => reset_selection(h, id),
                         ARCHIVE => archive(h),
                         DOCTOR => begin(h, Job::Doctor),
                         PLAN => begin(h, Job::Plan),
@@ -1952,12 +2536,7 @@ mod gui {
                     && (id == PATH && (w >> 16) == 0x300
                         || matches!(id, PROFILE | JOBS | MODE) && (w >> 16) == 1)
                 {
-                    clear_outputs(h);
-                    set(
-                        GetDlgItem(h, LOG),
-                        "Planı görmek için Ctrl+P, derlemeyi başlatmak için F5.\r\nHızlı deneme: Rust/CMake debug, Python uygulama klasörü, Android debug APK.\r\nYalnızca güvendiğiniz kaynakları onaylayın.",
-                    );
-                    status(h, "Hazır".into(), false);
+                    reset_selection(h, id);
                 }
                 0
             }
@@ -2031,14 +2610,18 @@ mod gui {
             (true, 0x4f) => folder(h),
             (true, 0x50) => begin(h, Job::Plan),
             (true, 0x45) => reveal(h),
+            (true, 0x43) if shift => copy_report(h),
+            (true, 0x48) => show_previous(h),
             (false, 0x74) => begin(h, Job::Build),
             (false, 0x0d) if focus == path || focus == combo || focus == jobs || focus == mode => {
                 begin(h, Job::Plan)
             }
             (false, 0x0d) => {
-                if [PASTE, DIR, ARCHIVE, PLAN, BUILD, DOCTOR, REVEAL]
-                    .iter()
-                    .any(|id| GetDlgItem(h, *id) == focus)
+                if [
+                    PASTE, DIR, ARCHIVE, REUSE, PLAN, BUILD, DOCTOR, REVEAL, REPORT, PREVIOUS,
+                ]
+                .iter()
+                .any(|id| GetDlgItem(h, *id) == focus)
                 {
                     SendMessageW(focus, 0xf5, 0, 0);
                 } else {
@@ -2049,14 +2632,17 @@ mod gui {
         }
         true
     }
-    pub unsafe fn run() {
-        SetProcessDPIAware();
-        let ole = OleInitialize(0) >= 0;
+    const CLASS: &str = "TezgahNative01";
+    unsafe fn create_window() -> Result<H, &'static str> {
+        let mut work = Rect::default();
+        if SystemParametersInfoW(48, 0, &mut work, 0) == 0 {
+            work = rect(0, 0, 1100, 760);
+        }
         let dc = GetDC(0);
         if dc != 0 {
             let dpi = GetDeviceCaps(dc, 90);
             if dpi >= 72 {
-                SCALE.with(|x| x.set(dpi))
+                SCALE.with(|x| x.set(fit_dpi(dpi, work.r - work.l, work.b - work.t)))
             }
             ReleaseDC(0, dc);
         }
@@ -2095,7 +2681,7 @@ mod gui {
             ])
         });
         let instance = GetModuleHandleW(null());
-        let name = wide("TezgahNative01");
+        let name = wide(CLASS);
         let mut app_icon = LoadIconW(instance, 1usize as P);
         if app_icon == 0 {
             app_icon = LoadIconW(0, 32512usize as P)
@@ -2108,21 +2694,16 @@ mod gui {
             instance,
             icon: app_icon,
             cursor: LoadCursorW(0, 32512usize as P),
-            background: BRUSH.with(|b| b.get()[0]),
+            background: 0, // WM_PAINT fills the entire client area.
             menu: null(),
             name: name.as_ptr(),
         };
         if RegisterClassW(&class) == 0 {
-            popup(0, "Pencere sınıfı kaydedilemedi.");
-            return;
+            return Err("Pencere sınıfı kaydedilemedi.");
         }
         let style = 0x02cf0000;
         let mut bounds = rect(0, 0, dp(868), dp(645));
         AdjustWindowRect(&mut bounds, style, 0);
-        let mut work = Rect::default();
-        if SystemParametersInfoW(48, 0, &mut work, 0) == 0 {
-            work = rect(0, 0, dp(1100), dp(760));
-        }
         let ww = (bounds.r - bounds.l).min(work.r - work.l);
         let hh = (bounds.b - bounds.t).min(work.b - work.t);
         let h = CreateWindowExW(
@@ -2140,9 +2721,11 @@ mod gui {
             null_mut(),
         );
         if h == 0 {
-            popup(0, "Masaüstü penceresi oluşturulamadı.");
-            return;
+            return Err("Masaüstü penceresi oluşturulamadı.");
         }
+        Ok(h)
+    }
+    unsafe fn message_loop(h: H) {
         ShowWindow(h, 5);
         UpdateWindow(h);
         SetFocus(GetDlgItem(h, PATH));
@@ -2153,14 +2736,107 @@ mod gui {
                 DispatchMessageW(&msg);
             }
         }
+    }
+    unsafe fn release_ui() {
+        UnregisterClassW(wide(CLASS).as_ptr(), GetModuleHandleW(null()));
         for f in FONTS.with(|v| v.get()) {
             DeleteObject(f);
         }
         for b in BRUSH.with(|v| v.get()) {
             DeleteObject(b);
         }
+    }
+    pub unsafe fn run() {
+        SetProcessDPIAware();
+        let ole = OleInitialize(0) >= 0;
+        match create_window() {
+            Ok(h) => message_loop(h),
+            Err(error) => popup(0, error),
+        }
+        release_ui();
         if ole {
             OleUninitialize();
+        }
+    }
+
+    // Exercise the real controls on the Windows runner, without showing the
+    // window, starting a project, navigating Explorer or touching the clipboard.
+    #[test]
+    fn native_result_controls_separate_current_and_previous_builds() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetWindowLongW(h: H, index: i32) -> i32;
+            fn IsWindowEnabled(h: H) -> i32;
+            fn DestroyWindow(h: H) -> i32;
+        }
+        unsafe {
+            let h = create_window().unwrap();
+            let child = |id| GetDlgItem(h, id);
+            let visible = |id| GetWindowLongW(child(id), -16) & 0x1000_0000 != 0;
+            let enabled = |id| IsWindowEnabled(child(id)) != 0;
+            let checked = || SendMessageW(child(REUSE), 0xf0, 0, 0) == 1;
+            assert!(!enabled(REVEAL) && !visible(REPORT) && !visible(PREVIOUS));
+            assert!(!visible(REUSE) && !checked());
+            set(child(PATH), r"C:\Ödev\Proje.zip");
+            assert!(visible(REUSE) && !checked());
+            SendMessageW(child(REUSE), 0xf1, 1, 0);
+            SendMessageW(h, 0x111, REUSE as usize, child(REUSE));
+            assert!(checked());
+            assert!(get(child(MODE_HINT)).contains("Yalnız Python"));
+            set(child(PATH), r"C:\Ödev\Yeni.zip");
+            assert!(visible(REUSE) && !checked());
+
+            let complete = |result| {
+                clear_outputs(h, false);
+                let (tx, channel) = mpsc::sync_channel(4);
+                tx.send(Event::Metrics(Metrics::default())).unwrap();
+                tx.send(Event::Done(result)).unwrap();
+                TASK.with(|slot| {
+                    *slot.borrow_mut() = Some(Running {
+                        channel,
+                        start: Instant::now(),
+                        job: Job::Build,
+                        started: local_time(),
+                        selection: Selection::default(),
+                        metrics: Metrics::default(),
+                        label: "Derleniyor",
+                        seconds: 0,
+                        cancel: None,
+                    })
+                });
+                BUSY.with(|slot| slot.set(true));
+                tick(h);
+            };
+            complete(Ok(Completion::Finished(Some(Artifacts {
+                mode: Mode::Standard,
+                kind: ArtifactKind::Files,
+                paths: vec![r"C:\Ödev\Sonuc.exe".into()],
+            }))));
+            assert!(enabled(REVEAL) && visible(REPORT) && enabled(REPORT));
+            assert!(!visible(PREVIOUS));
+            complete(Err("Kaynak okunamadı".to_string()));
+            assert!(!enabled(REVEAL) && visible(REPORT) && visible(PREVIOUS));
+            assert!(get(child(STATUS_LABEL)).contains("başarısız"));
+            HISTORY.with(|slot| {
+                let history = slot.borrow();
+                assert!(history.previous().unwrap().contains("Sonuc.exe"));
+                assert!(!history.report.as_ref().unwrap().contains("Sonuc.exe"));
+            });
+            complete(Ok(Completion::Canceled));
+            assert!(!enabled(REVEAL) && visible(PREVIOUS) && enabled(PREVIOUS));
+            let bounds = |id| {
+                let mut area = Rect::default();
+                assert_ne!(GetWindowRect(child(id), &mut area), 0);
+                area
+            };
+            assert!(bounds(REPORT).r < bounds(PREVIOUS).l);
+            assert!(bounds(PREVIOUS).r < bounds(STOP).l);
+            set(child(PATH), r"C:\Farkli");
+            assert!(!visible(REUSE) && !visible(REPORT) && !visible(PREVIOUS));
+            complete(Err("Başka proje".to_string()));
+            assert!(!enabled(REVEAL) && !visible(PREVIOUS));
+            assert_ne!(DestroyWindow(h), 0);
+            release_ui();
         }
     }
 }
@@ -2169,30 +2845,62 @@ mod tests {
     use super::runner::*;
     use std::{path::Path, sync::mpsc::sync_channel};
     #[test]
+    fn footer_fits_small_high_dpi_work_areas_without_rescaling_large_displays() {
+        for (dpi, width, height) in [
+            (144, 1366, 708),
+            (120, 1280, 664),
+            (192, 1024, 550),
+            (168, 800, 515),
+            (192, 3840, 2070),
+        ] {
+            let scale = fit_dpi(dpi, width, height);
+            assert!((72..=dpi).contains(&scale));
+            assert!(MIN_WINDOW.0 * scale / 96 <= width);
+            assert!(MIN_WINDOW.1 * scale / 96 <= height);
+        }
+        assert_eq!(fit_dpi(144, 1920, 1000), 144);
+    }
+    #[test]
     fn trust_only_for_confirmed_build() {
         let dir = Path::new("D:\\Mavi Proje\\Ödev & iş.zip");
-        assert!(arguments(Job::Build, dir, 0, 0, Mode::Standard, false, None).is_err());
-        assert!(arguments(Job::Plan, dir, 100, 0, Mode::Standard, false, None).is_err());
+        assert!(arguments(Job::Build, dir, Selection::default(), false, None).is_err());
+        assert!(arguments(
+            Job::Plan,
+            dir,
+            Selection::new(100, 0, Mode::Standard),
+            false,
+            None
+        )
+        .is_err());
         for p in 0..PROFILES.len() {
-            let a = arguments(Job::Build, dir, p, 0, Mode::Standard, true, None).unwrap();
+            let a = arguments(
+                Job::Build,
+                dir,
+                Selection::new(p, 0, Mode::Standard),
+                true,
+                None,
+            )
+            .unwrap();
             assert_eq!(a[2], dir.as_os_str());
             assert_eq!(a[4], PROFILES[p].0);
             assert_eq!(&a[6..], ["--mode", "standard", "--json"]);
             assert_eq!(a[5], "--trusted");
-            assert!(
-                !arguments(Job::Plan, dir, p, 0, Mode::Standard, false, None)
-                    .unwrap()
-                    .iter()
-                    .any(|s| s == "--trusted")
-            );
+            assert!(!arguments(
+                Job::Plan,
+                dir,
+                Selection::new(p, 0, Mode::Standard),
+                false,
+                None
+            )
+            .unwrap()
+            .iter()
+            .any(|s| s == "--trusted"));
         }
         assert_eq!(
             arguments(
                 Job::Doctor,
                 Path::new(""),
-                0,
-                0,
-                Mode::Standard,
+                Selection::default(),
                 false,
                 None
             )
@@ -2209,7 +2917,8 @@ mod tests {
         for (profile, (key, _)) in PROFILES.iter().enumerate() {
             for mode in MODES {
                 for job in [Job::Plan, Job::Build] {
-                    let result = arguments(job, project, profile, 0, mode, true, None);
+                    let result =
+                        arguments(job, project, Selection::new(profile, 0, mode), true, None);
                     if mode == Mode::Quick && matches!(*key, "node" | "custom") {
                         assert!(result.is_err());
                     } else {
@@ -2221,7 +2930,14 @@ mod tests {
             }
         }
         assert_eq!(
-            arguments(Job::Doctor, project, 0, 0, Mode::Quick, false, None).unwrap(),
+            arguments(
+                Job::Doctor,
+                project,
+                Selection::new(0, 0, Mode::Quick),
+                false,
+                None
+            )
+            .unwrap(),
             ["doctor", "--json"]
         );
     }
@@ -2230,18 +2946,39 @@ mod tests {
     fn parallelism_is_explicit_and_never_added_to_doctor() {
         let dir = Path::new("D:\\Proje");
         for job in [Job::Plan, Job::Build] {
-            assert!(!arguments(job, dir, 0, 0, Mode::Standard, true, None)
+            assert!(!arguments(job, dir, Selection::default(), true, None)
                 .unwrap()
                 .iter()
                 .any(|arg| arg == "--jobs"));
-            assert!(arguments(job, dir, 0, WORKERS.len(), Mode::Standard, true, None).is_err());
+            assert!(arguments(
+                job,
+                dir,
+                Selection::new(0, WORKERS.len(), Mode::Standard),
+                true,
+                None
+            )
+            .is_err());
             for workers in [1, 2] {
-                let a = arguments(job, dir, 0, workers, Mode::Standard, true, None).unwrap();
+                let a = arguments(
+                    job,
+                    dir,
+                    Selection::new(0, workers, Mode::Standard),
+                    true,
+                    None,
+                )
+                .unwrap();
                 let i = a.iter().position(|arg| arg == "--jobs").unwrap();
                 assert_eq!(a[i + 1].to_str().unwrap(), workers.to_string());
             }
         }
-        let args = arguments(Job::Doctor, dir, 0, 2, Mode::Standard, true, None).unwrap();
+        let args = arguments(
+            Job::Doctor,
+            dir,
+            Selection::new(0, 2, Mode::Standard),
+            true,
+            None,
+        )
+        .unwrap();
         assert_eq!(args, ["doctor", "--json"]);
     }
     #[test]

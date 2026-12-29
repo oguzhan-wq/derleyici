@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/python-perf.yml'
       - 'ci/benchmark_python_windows.py'
+      - 'ci/benchmark_zip_reuse.py'
       - 'ci/python_fixture/**'
 
 permissions:
@@ -41,9 +42,16 @@ jobs:
         shell: pwsh
         run: |
           & "$env:RUNNER_TEMP\perf-env\Scripts\python.exe" -u ci/benchmark_python_windows.py --rounds 2 --report python-performance.json
+      - name: Measure a trusted Python ZIP with and without reusable workspaces
+        shell: pwsh
+        run: |
+          & "$env:RUNNER_TEMP\perf-env\Scripts\python.exe" -u ci/benchmark_zip_reuse.py --cli target/release/tezgah.exe --rounds 2 --report python-zip-performance.json
+          if ($LASTEXITCODE) { throw 'ZIP performans testi başarısız.' }
       - uses: actions/upload-artifact@v4
         with:
           name: Python-tek-EXE-olcumu
-          path: python-performance.json
+          path: |
+            python-performance.json
+            python-zip-performance.json
           if-no-files-found: error
           retention-days: 30

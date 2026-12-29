@@ -1,0 +1,44 @@
+name: Derleme isci ve bellek olcumu
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/worker-budget.yml'
+      - 'olcum/isci-butcesi.py'
+permissions:
+  contents: read
+
+jobs:
+  worker-budget-windows:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Compile measurement entry point
+        shell: pwsh
+        run: |
+          cargo +stable build --locked --release --bin tezgah
+          if ($LASTEXITCODE) { throw 'Tezgah CLI compile failed.' }
+          python -m pip install --only-binary=:all: 'psutil==7.2.2'
+          if ($LASTEXITCODE) { throw 'Measurement dependency failed.' }
+      - name: Observe 1, 2, and 4 compiler workers in paired rounds
+        shell: pwsh
+        run: |
+          python -u olcum/isci-butcesi.py target/release/tezgah.exe --units 48 --rounds 2 --workers 1 2 4 --work-root "$env:RUNNER_TEMP" |
+            Tee-Object -FilePath worker-budget.jsonl
+          if ($LASTEXITCODE) { throw 'Worker-budget benchmark failed.' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-isci-butcesi-olcumu
+          path: worker-budget.jsonl
+          if-no-files-found: error
+          retention-days: 30

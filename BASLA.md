@@ -1,4 +1,4 @@
-# Tezgâh 0.3.0
+# Tezgâh 0.4.0
 
 Tezgâh, proje türünü algılayan yerel bir derleme ve paketleme yöneticisidir. Kendi derleyicilerini icat etmez; yerelde kurulu araçları çalıştırır. Proje içeriğini sunucuya yüklemez. Derleme aracı kendi bağımlılıklarını indirmeye çalışabilir.
 
@@ -20,6 +20,12 @@ Tezgâh, proje türünü algılayan yerel bir derleme ve paketleme yöneticisidi
 | Başka araç | `tezgah.json` içinde komut, argümanlar ve çıktı yolları | Projeye göre |
 
 APK üretmek, herhangi bir masaüstü projesini Android’e taşımak değildir. Python ve Node masaüstü projelerinin Android’e derlenebilmesi için Android’e uygun proje yapısı veya özel paketleyici gerekir. Geçersiz kaynak sessizce değiştirilmez ve başarısız iş başarılı sayılmaz. İmzalı dağıtım için ilgili platformun imzalama süreci ayrıca gerekir.
+
+### Aynı Python ZIP’ini yeniden derleme
+
+**Python ZIP çalışma alanını yeniden kullan** seçeneği başlangıçta kapalıdır. Açınca aynı ZIP içeriği için doğrulanmış yerel çalışma alanı ve PyInstaller ara dosyaları tekrar kullanılabilir. Sonucun yeniden üretildiği doğrulanır; eski EXE yeniymiş gibi gösterilmez. ZIP içeriği değişirse başka bir çalışma alanı kullanılır. Aktarılan kaynak dosyalarını elle düzenlemek istersen normal bir kaynak klasörünü seç. Seçenek Android, Node, Rust ve özel tarifler için uygulanmaz.
+
+Ayrıntılı süre raporunu **Raporu kopyala** ile sen alırsın. Rapor kaynak yolu ve ham derleme günlüğü içermez. Başarısız veya iptal edilen bir derlemenin önceki başarısı, mevcut sonuçtan ayrı etiketlenir.
 
 **Yalnız güvendiğin projeyi derle.** Build adımı proje betiklerini çalıştırabilir. ZIP açılımı ayrı bir kullanıcı dizininde gerçekleşir; kaynak ZIP’e yazılmaz. Orijinal kaynak klasörü seçildiğinde Cargo/Gradle gibi araçlar o projenin normal çıktı ve önbellek dosyalarını oluşturur.
 

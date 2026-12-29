@@ -708,3 +708,384 @@ fn quick_native_artifacts_remain_independent_and_match_actual_mode() {
         .contains("ayrı derleme dizini"));
     assert!(!p.0.join("ortak").join("mode-test").exists());
 }
+
+mod zip_import {
+    use super::*;
+    use std::io::Write;
+    use std::path::Path;
+    use zip::write::SimpleFileOptions;
+
+    // Every test owns a separate local cache. No user or machine settings are
+    // changed and no installed application's real cache is touched.
+    fn archive(p: &Project, files: &[(&str, &str)]) -> PathBuf {
+        let path = p.0.join("Şehir kalıbı.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for &(name, value) in files {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(value.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        path
+    }
+
+    fn invoke(path: &Path, action: &str, flags: &[&str], ok: bool) -> Vec<Value> {
+        let base = path.parent().unwrap().join("Yerel");
+        let result = Command::new(env!("CARGO_BIN_EXE_tezgah"))
+            .args([action, "--json", "--project"])
+            .arg(path)
+            .env("XDG_CACHE_HOME", &base)
+            .env("LOCALAPPDATA", &base)
+            .args(flags)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        assert_eq!(
+            result.status.success(),
+            ok,
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let events = stdout
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect::<Vec<_>>();
+        if !ok {
+            assert!(events.iter().all(|e| e["kind"] != "result"));
+            assert_eq!(events.last().unwrap()["kind"], "error");
+        }
+        events
+    }
+    fn root(events: &[Value]) -> PathBuf {
+        events
+            .iter()
+            .find_map(|event| {
+                event["message"]
+                    .as_str()?
+                    .strip_prefix("Kaynak: ")
+                    .map(PathBuf::from)
+            })
+            .unwrap()
+    }
+    fn plan(path: &Path) -> PathBuf {
+        root(&invoke(path, "plan", &["--reuse-zip"], true))
+    }
+    fn message(events: &[Value], needle: &str) -> bool {
+        events
+            .iter()
+            .any(|e| e["message"].as_str().unwrap_or_default().contains(needle))
+    }
+    #[test]
+    fn zip_reuse_is_explicit_and_never_grants_execution() {
+        let p = Project::new();
+        let file = archive(&p, &[("main.py", "raise RuntimeError()")]);
+        let err = invoke(&file, "build", &["--reuse-zip"], false);
+        assert!(message(&err, "Güven onayı"));
+        assert!(!p.0.join("Yerel").exists());
+        let one = root(&invoke(&file, "plan", &[], true));
+        let two = root(&invoke(&file, "plan", &[], true));
+        let persistent = plan(&file);
+        assert_ne!(one, two);
+        assert_ne!(persistent, two);
+        assert!(!persistent.join(".tezgah").exists());
+        assert_eq!(persistent, plan(&file));
+        p.file("main.py", "pass");
+        p.run("plan", &["--reuse-zip"], false);
+        let other = archive(&p, &[("Cargo.toml", "")]);
+        assert!(message(
+            &invoke(&other, "plan", &["--reuse-zip"], false),
+            "yalnızca Python"
+        ));
+    }
+
+    #[test]
+    fn byte_identity_not_name_mtime_or_size_selects_the_workspace() {
+        let p = Project::new();
+        let file = archive(
+            &p,
+            &[
+                ("Dizin/örnek/main.py", "print('A')"),
+                ("Dizin/örnek/veri.txt", "a"),
+            ],
+        );
+        let original = fs::read(&file).unwrap();
+        let mtime = file.metadata().unwrap().modified().unwrap();
+        let first = plan(&file);
+        assert_eq!(first.file_name().unwrap(), "örnek");
+        let clone = p.0.join("Kopya.ZIP");
+        fs::copy(&file, &clone).unwrap();
+        assert_eq!(first, plan(&clone));
+        assert_eq!(original, fs::read(&file).unwrap());
+        let file = archive(
+            &p,
+            &[
+                ("Dizin/örnek/main.py", "print('B')"),
+                ("Dizin/örnek/veri.txt", "a"),
+            ],
+        );
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_eq!(original.len(), fs::metadata(&file).unwrap().len() as usize);
+        let second = plan(&file);
+        assert_ne!(first, second);
+        assert_eq!(
+            fs::read_to_string(second.join("main.py")).unwrap(),
+            "print('B')"
+        );
+        assert_eq!(
+            fs::read_to_string(first.join("main.py")).unwrap(),
+            "print('A')"
+        );
+    }
+
+    #[test]
+    fn edited_added_and_deleted_files_are_not_silently_built_or_overwritten() {
+        let p = Project::new();
+        let file = archive(
+            &p,
+            &[
+                ("Kaynak/main.py", "print('A')"),
+                ("Kaynak/alt/veri.txt", "A"),
+            ],
+        );
+        let base = plan(&file);
+        let path = base.join("main.py");
+        let time = path.metadata().unwrap().modified().unwrap();
+        fs::write(&path, "print('B')").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        let err = invoke(&file, "build", &["--trusted", "--reuse-zip"], false);
+        assert!(message(&err, "kaynaklar değişmiş"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "print('B')");
+        assert!(!base.join(".tezgah").exists());
+        fs::write(&path, "print('A')").unwrap();
+        fs::write(base.join("tezgah.json"), "{}").unwrap();
+        invoke(&file, "plan", &["--reuse-zip"], false);
+        fs::remove_file(base.join("tezgah.json")).unwrap();
+        fs::remove_file(base.join("alt/veri.txt")).unwrap();
+        invoke(&file, "plan", &["--reuse-zip"], false);
+        let fresh = root(&invoke(&file, "plan", &[], true));
+        assert_ne!(fresh, base);
+        assert_eq!(fs::read_to_string(fresh.join("alt/veri.txt")).unwrap(), "A");
+    }
+
+    #[test]
+    fn interrupted_import_and_bundled_caches_are_rejected() {
+        let p = Project::new();
+        for bad in [
+            "../kaç.py",
+            "a/.TEZGAH/in.py",
+            "a/__pycache__/tiny",
+            "a/.venv/x",
+            "imp.pyc",
+            "MAIN.PY",
+        ] {
+            let file = archive(&p, &[("main.py", "pass"), (bad, "pass")]);
+            invoke(&file, "plan", &["--reuse-zip"], false);
+        }
+        let file = archive(&p, &[("main.py", "print('A')")]);
+        let mut bytes = fs::read(&file).unwrap();
+        let at = bytes.windows(5).position(|b| b == b"print").unwrap();
+        bytes[at] = b'x'; // corrupt stored data without updating the CRC
+        fs::write(&file, &bytes).unwrap();
+        invoke(&file, "plan", &["--reuse-zip"], false);
+        let cache =
+            p.0.join("Yerel")
+                .join(if cfg!(windows) { "Tezgah" } else { "tezgah" })
+                .join("zip-v1");
+        assert!(fs::read_dir(cache)
+            .unwrap()
+            .all(|f| f.unwrap().file_type().unwrap().is_file()));
+        assert!(!p.0.join("kaç.py").exists());
+    }
+
+    #[test]
+    fn shared_archive_index_limits_and_duplicate_entries() {
+        let p = Project::new();
+        let file = archive(&p, &[("main.py", "pass"), ("more.py", "pass")]);
+        let original = fs::read(&file).unwrap();
+        let mut bytes = original.clone();
+        // Test normal ZIP32 bounds without expanding a large input.
+        let end = bytes.len() - 22;
+        for pos in [8, 10] {
+            bytes[end + pos..end + pos + 2].copy_from_slice(&20_001_u16.to_le_bytes());
+        }
+        fs::write(&file, &bytes).unwrap();
+        assert!(message(
+            &invoke(&file, "plan", &["--reuse-zip"], false),
+            "20.000"
+        ));
+        let mut bytes = original.clone();
+        let central = bytes.windows(4).position(|s| s == b"PK\x01\x02").unwrap();
+        bytes[central + 24..central + 28]
+            .copy_from_slice(&(128_u32 * 1024 * 1024 + 1).to_le_bytes());
+        fs::write(&file, &bytes).unwrap();
+        assert!(message(
+            &invoke(&file, "plan", &["--reuse-zip"], false),
+            "boyut"
+        ));
+        let mut bytes = original;
+        while let Some(at) = bytes.windows(7).position(|s| s == b"more.py") {
+            bytes[at..at + 7].copy_from_slice(b"main.py");
+        }
+        fs::write(&file, bytes).unwrap();
+        invoke(&file, "plan", &["--reuse-zip"], false);
+    }
+
+    #[test]
+    fn archive_pre_cancel_and_malformed_inputs_leave_no_work() {
+        let p = Project::new();
+        let file = archive(&p, &[("main.py", "pass")]);
+        let flag = p.0.join("cancel");
+        fs::write(&flag, "").unwrap();
+        let base = p.0.join("Yerel");
+        let output = Command::new(env!("CARGO_BIN_EXE_tezgah"))
+            .args(["build", "--trusted", "--reuse-zip", "--json", "--project"])
+            .arg(&file)
+            .arg("--cancel-file")
+            .arg(flag)
+            .env("XDG_CACHE_HOME", &base)
+            .env("LOCALAPPDATA", &base)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(130));
+        assert!(!base.exists());
+        let row: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(row["kind"], "canceled");
+        for bad in [b"".as_slice(), b"PK\x05\x06", b"not a zip file"] {
+            fs::write(&file, bad).unwrap();
+            invoke(&file, "plan", &["--reuse-zip"], false);
+        }
+    }
+
+    #[test]
+    fn shared_lock_is_exclusive_and_released_by_os() {
+        let p = Project::new();
+        let file = archive(&p, &[("main.py", "pass")]);
+        let base = plan(&file);
+        let lock_path = base.parent().unwrap().with_extension("lock");
+        let f = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .unwrap();
+        f.try_lock().unwrap();
+        let err = invoke(&file, "plan", &["--reuse-zip"], false);
+        assert!(message(&err, "başka bir işlemde"));
+        drop(f);
+        assert_eq!(plan(&file), base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_import_rejects_replaced_directories_and_linked_files() {
+        use std::os::unix::fs::symlink;
+        let p = Project::new();
+        let file = archive(&p, &[("main.py", "pass"), ("alt/x.py", "pass")]);
+        let base = plan(&file);
+        fs::rename(base.join("alt"), p.0.join("alt")).unwrap();
+        symlink(p.0.join("alt"), base.join("alt")).unwrap();
+        invoke(&file, "plan", &["--reuse-zip"], false);
+        fs::remove_file(base.join("alt")).unwrap();
+        fs::rename(p.0.join("alt"), base.join("alt")).unwrap();
+        fs::hard_link(base.join("main.py"), p.0.join("other")).unwrap();
+        invoke(&file, "plan", &["--reuse-zip"], false);
+        fs::remove_file(p.0.join("other")).unwrap();
+        symlink(&p.0, base.join(".tezgah")).unwrap();
+        invoke(&file, "build", &["--reuse-zip", "--trusted"], false);
+        assert!(!p.0.join("build.lock").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirected_generated_paths_must_fail_before_any_output_creation() {
+        use std::os::unix::fs::symlink;
+        let p = Project::new();
+        let file = archive(&p, &[("main.py", "pass"), ("veri/id.txt", "a")]);
+        let base = plan(&file);
+        fs::create_dir(base.join(".tezgah")).unwrap();
+        symlink(base.join("veri"), base.join(".tezgah/dist")).unwrap();
+        let err = invoke(&file, "build", &["--reuse-zip", "--trusted"], false);
+        assert!(message(&err, "bağlantı"));
+        assert_eq!(fs::read_dir(base.join("veri")).unwrap().count(), 1);
+        assert!(!base.join(".tezgah/build.lock").exists());
+    }
+
+    #[test]
+    #[ignore = "needs Python 3 + PyInstaller 6; run in the packaging CI job"]
+    fn python_zip_real_packages() {
+        let p = Project::new();
+        let make = |message| {
+            archive(
+                &p,
+                &[
+                    ("Kod/tezgah.json", r#"{"name":"Kutu"}"#),
+                    ("Kod/main.py", "import yardimci\nprint(yardimci.mesaj)\n"),
+                    ("Kod/yardimci.py", message),
+                ],
+            )
+        };
+        let file = make("mesaj='A'\n");
+        let run = |mode: &str, expected: &str| {
+            let zip_before = fs::read(&file).unwrap();
+            let rows = invoke(
+                &file,
+                "build",
+                &["--trusted", "--reuse-zip", "--mode", mode],
+                true,
+            );
+            assert_eq!(fs::read(&file).unwrap(), zip_before);
+            assert!(rows.iter().any(|e| e["stage"] == "Python paketleme"));
+            let result = rows.last().unwrap();
+            assert_eq!(result["kind"], "result");
+            let mut binary = PathBuf::from(result["outputs"][0].as_str().unwrap());
+            if mode == "quick" {
+                binary.push(format!("Kutu{}", env::consts::EXE_SUFFIX));
+            }
+            let output = Command::new(&binary)
+                .current_dir(&p.0)
+                .env_remove("PYTHONPATH")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
+            println!(
+                "ZIP {mode} {expected}: {} ms, work verified={}",
+                result["elapsed_ms"],
+                message(&rows, "ara dosyalar doğrulandı")
+            );
+            (root(&rows), binary, rows)
+        };
+        let (first, exe_a, _) = run("standard", "A");
+        let original = fs::read(&exe_a).unwrap();
+        let (again, exe_b, warm) = run("standard", "A");
+        assert_eq!(first, again);
+        assert_ne!(exe_a, exe_b);
+        assert!(message(&warm, "ara dosyalar doğrulandı"));
+        let toc = first.join(".tezgah/py-work/Kutu/Analysis-00.toc");
+        assert!(toc.is_file());
+        fs::write(&toc, "corrupt").unwrap();
+        let (_, _, recovered) = run("standard", "A");
+        assert!(message(&recovered, "Eski ara dosyalar ayrıldı"));
+        let (quick, _, _) = run("quick", "A");
+        assert_eq!(quick, first);
+        assert!(first.join(".tezgah/py-work-quick").is_dir());
+        make("mesaj='B'\n");
+        let (next, _, _) = run("standard", "B");
+        assert_ne!(next, first);
+        assert_eq!(original, fs::read(exe_a).unwrap());
+    }
+}

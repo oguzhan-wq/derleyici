@@ -80,7 +80,26 @@ pub struct Step {
     pub program: PathBuf,
     pub args: Vec<String>,
 }
+// Probe only during a trusted Python build, in the same interpreter/environment
+// PyInstaller will see. Don't report packages, sys.path or environment values.
+const PYTHON_PROBE: &str = r#"import hashlib, sys, os, importlib.metadata as md
+h=hashlib.sha256()
+def add(x):
+    h.update(repr(x).encode('utf-8','surrogatepass'))
+    h.update(bytes(1))
+add((sys.version,sys.executable,sys.prefix,sys.base_prefix,sys.path))
+add([(k,os.getenv(k)) for k in ('PATH','PYTHONHOME','PYTHONPATH','VIRTUAL_ENV','PYTHONOPTIMIZE','PYTHONHASHSEED','SOURCE_DATE_EPOCH')])
+packages=[]
+for d in md.distributions():
+    info=d.metadata
+    packages.append((info.get('Name') or '',info.get('Version') or '',str(d.locate_file(''))))
+for pkg in sorted(packages):
+    add(pkg)
+print('TEZGAH_ENV:'+h.hexdigest())"#;
 impl Step {
+    pub fn python_probe(&self) -> bool {
+        self.args.last().is_some_and(|s| s == PYTHON_PROBE)
+    }
     fn new(program: impl Into<PathBuf>, args: &[&str]) -> Self {
         Self {
             program: program.into(),
@@ -238,6 +257,7 @@ pub fn make(
     jobs: usize,
     ccache: bool,
     mode: Mode,
+    reuse_zip: bool,
 ) -> AppResult<Plan> {
     let quick = mode == Mode::Quick;
     let jobs = jobs.to_string();
@@ -247,6 +267,9 @@ pub fn make(
         Config::default()
     };
     let profile = select(root, &c, requested)?;
+    if reuse_zip && profile != "python" {
+        return Err("--reuse-zip yalnızca Python ZIP dosyaları ile kullanılabilir.".into());
+    }
     if ccache && profile != "cmake" {
         return Err("--compiler-cache ccache yalnızca CMake profilinde destekleniyor.".into());
     }
@@ -396,6 +419,7 @@ pub fn make(
                 .or_else(|| single_py(root))
                 .ok_or("Python giriş dosyası belirsiz. tezgah.json içinde entry ayarlayın.")?;
             let src = entry(root, &file)?;
+            crate::python_stamp::check_entry(root, &src)?;
             if !file.ends_with(".py") {
                 return Err("Python için .py dosyası seçin.".into());
             }
@@ -425,6 +449,11 @@ pub fn make(
                 &src.to_string_lossy()
             ].map(str::to_owned));
             steps.push(preflight);
+            let mut probe = s.clone();
+            probe
+                .args
+                .extend(["-B", "-c", PYTHON_PROBE].map(str::to_owned));
+            steps.push(probe);
             let name = out.file_name().unwrap().to_string_lossy();
             let name = name
                 .strip_suffix(std::env::consts::EXE_SUFFIX)

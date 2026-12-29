@@ -1,6 +1,7 @@
 mod archive;
 mod engine;
 mod profile;
+mod python_stamp;
 
 use profile::{Mode, Target};
 use serde_json::json;
@@ -157,7 +158,7 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
             return Ok(());
         }
         "--help" | "-h" => {
-            r.say("log","tezgah doctor [--json]\ntezgah plan --project <klasör|zip> [--profile auto|python|rust|node|cmake|android|custom] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--json]\ntezgah build --project <klasör|zip> --trusted [--profile ...] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--cancel-file <yol>] [--json]\n--mode quick: Cargo dev, CMake Debug, PyInstaller 6+ klasör paketi, Android debug APK. Node ve özel komutlarda desteklenmez.\n--compiler-cache ccache: CMake + Ninja/Makefiles için yerel derleyici önbelleği (önceden kurulu ccache gerekli).\n--jobs: Cargo, CMake ve Gradle için eşzamanlı iş sayısı. Varsayılan: kullanılabilir işlemcilerin yarısı (1–4).\nYalnızca güvendiğiniz projeleri derleyin. Derleme, kod çalıştırabilir ve araçlar bağımlılık indirebilir.");
+            r.say("log","tezgah doctor [--json]\ntezgah plan --project <klasör|zip> [--profile auto|python|rust|node|cmake|android|custom] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--reuse-zip] [--json]\ntezgah build --project <klasör|zip> --trusted [--profile ...] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--reuse-zip] [--cancel-file <yol>] [--json]\n--mode quick: Cargo dev, CMake Debug, PyInstaller 6+ klasör paketi, Android debug APK. Node ve özel komutlarda desteklenmez.\n--reuse-zip: Yalnızca Python ZIP’leri. Aynı arşiv tekrar seçildiğinde doğrulanmış kaynakları ve ara dosyaları kullanır; paketleme yine çalışır.\n--compiler-cache ccache: CMake + Ninja/Makefiles için yerel derleyici önbelleği (önceden kurulu ccache gerekli).\n--jobs: Cargo, CMake ve Gradle için eşzamanlı iş sayısı. Varsayılan: kullanılabilir işlemcilerin yarısı (1–4).\nYalnızca güvendiğiniz projeleri derleyin. Derleme, kod çalıştırabilir ve araçlar bağımlılık indirebilir.");
             return Ok(());
         }
         _ => return Err("Geçersiz komut. Yardım: tezgah --help".into()),
@@ -165,6 +166,7 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
     let mut path = None;
     let mut cancel_path = None;
     let mut compiler_cache = false;
+    let mut reuse_zip = false;
     let mut profile = "auto";
     let mut mode = Mode::Standard;
     let mut trusted = false;
@@ -175,6 +177,7 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
             "--profile" => profile = it.next().ok_or("Profil eksik.")?,
             "--project" => path = Some(Path::new(it.next().ok_or("Proje yolu eksik.")?)),
             "--trusted" => trusted = true,
+            "--reuse-zip" => reuse_zip = true,
             "--mode" => mode = Mode::parse(it.next().ok_or("--mode için değer eksik.")?)?,
             "--compiler-cache" => {
                 if it.next().map(String::as_str) != Some("ccache") {
@@ -208,20 +211,31 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
     if input.is_file() {
         r.say(
             "log",
-            "Arşiv denetleniyor ve ayrı bir çalışma alanına açılıyor…",
+            if reuse_zip {
+                "ZIP ve çalışma alanı doğrulanıyor…"
+            } else {
+                "Arşiv denetleniyor ve ayrı bir çalışma alanına açılıyor…"
+            },
         );
     }
     let import_started = Instant::now();
-    let root = native_path(archive::resolve_project(input)?);
+    let workspace = archive::resolve_project(input, reuse_zip, &cancel)?;
+    let root = &workspace.root;
+    let status = if workspace.reused {
+        "ZIP içeriği doğrulandı; mevcut çalışma alanı kullanılacak"
+    } else if reuse_zip {
+        "ZIP için yeni doğrulanmış çalışma alanı oluşturuldu"
+    } else {
+        "Arşiv açıldı ve denetlendi"
+    };
+    if reuse_zip && action == "plan" {
+        r.say("log", status);
+    }
     if input.is_file() && action == "build" {
-        r.timing(
-            "import",
-            "Arşiv açıldı ve denetlendi",
-            import_started.elapsed().as_millis(),
-        );
+        r.timing("import", status, import_started.elapsed().as_millis());
     }
     cancel.checkpoint()?;
-    let plan = profile::make(&root, profile, jobs, compiler_cache, mode)?;
+    let plan = profile::make(root, profile, jobs, compiler_cache, mode, reuse_zip)?;
     r.say("plan", format!("Kaynak: {}", root.display()));
     r.say("plan", format!("Profil: {}", plan.label));
     r.say("plan", format!("Derleme türü: {}", plan.mode.label()));
@@ -250,6 +264,13 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
         );
     }
     for step in &plan.steps {
+        if matches!(plan.target, Target::Python { .. }) && step.python_probe() {
+            r.say(
+                "plan",
+                "  Python ortamı ve kurulu paket sürümleri denetlenecek.",
+            );
+            continue;
+        }
         r.say(
             "plan",
             format!("  {} {:?}", step.program.display(), step.args),
@@ -259,7 +280,7 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
         r.say("plan", "CMake File API ile tek uygulama hedefi seçilir. Birden fazla hedef varsa tezgah.json içine bin ekleyin.");
     }
     if action == "build" {
-        let outputs = engine::execute(&root, &plan, &cancel, r)?;
+        let outputs = engine::execute(&workspace, &plan, &cancel, r)?;
         cancel.checkpoint()?;
         r.finish(&outputs, &plan, start.elapsed().as_millis());
     } else {

@@ -225,11 +225,13 @@ def summary(info, rows):
             lines.append(f"| {label} | {title} | {med('wall_ms'):.1f} | {med('cpu_ms'):.1f} | "
                          f"{med('peak_rss_bytes') / 2**20:.1f} | {med('exercise_ms'):.1f} |")
     lines.extend(["", "Her tur ayrı, boş proje ve PyInstaller önbelleğiyle başlar. Tekrar ve "
-                  "modül düzenlemesi aynı ara dizinleri, her çıktı farklı bir hedefi kullanır. "
-                  "Sistem önbelleği temizlenmez. Tek turlarda önce doğrudan, çiftlerde önce Tezgâh.",
+                  "modül düzenlemesi aynı çalışma yollarını kullanır; 0.4 ile Tezgâh değişen "
+                  "kaynakta önceki ara dosyaları ayırarak yeniden paketler. Her çıktı farklı "
+                  "bir hedefe gider. Sistem önbelleği temizlenmez. Tek turlarda önce doğrudan, "
+                  "çiftlerde önce Tezgâh.",
                   "", "Aynı Python, paketler ve tek dosya parametreleri; Windows’ta aynı düşük "
-                  "işlem önceliği. Tezgâh'ın sözdizimi kontrolü ve çıktı doğrulaması duvar "
-                  "süresine dahildir. Kurulum, EXE'yi çalıştırma ve rapor denetimi hariçtir. "
+                  "işlem önceliği. Tezgâh’ın sözdizimi, ortam, kaynak ve çıktı denetimleri "
+                  "duvar süresine dahildir. Kurulum, ikiliyi çalıştırma ve rapor denetimi hariçtir. "
                   "Uygulama sütunu açılış ve rapor üretimini ayrıca gösterir.",
                   "", f"psutil: ~{POLL_SECONDS * 1000:g} ms arayla süreç ağacı. CPU: süreç başına "
                   "son gözlenen kullanıcı + çekirdek süreleri toplamı; RSS: eşzamanlı toplamın "

@@ -88,6 +88,8 @@ struct Evidence {
     bins: BTreeSet<PathBuf>,
     cargo_fresh: BTreeSet<PathBuf>,
     gradle_cached: bool,
+    shared_zip: bool,
+    python_environment: Option<String>,
 }
 
 fn invoke(
@@ -130,6 +132,7 @@ fn step_stage(step: &Step, target: &Target) -> &'static str {
         Target::CMake { .. } => "CMake derleme",
         Target::Cargo { .. } => "Cargo derleme",
         Target::Python { .. } if step.args.iter().any(|s| s == "-I") => "Python sözdizimi",
+        Target::Python { .. } if step.python_probe() => "Python ortamı",
         Target::Python { .. } => "Python paketleme",
         Target::Sea { .. } if step.args.first().is_some_and(|s| s == "--check") => "Node sözdizimi",
         Target::Sea { .. } if step.args.first().is_some_and(|s| s == "--build-sea") => {
@@ -212,6 +215,9 @@ fn invoke_inner(
     let mut diagnosis = None;
     if matches!(target, Target::Python { .. }) {
         command.env("PYTHONUTF8", "1");
+        if e.shared_zip {
+            command.env("PYTHONDONTWRITEBYTECODE", "1");
+        }
     }
     let mut child = command.spawn().map_err(|er| {
         if er.kind() == std::io::ErrorKind::NotFound && matches!(target, Target::CMake { .. }) {
@@ -261,6 +267,15 @@ fn invoke_inner(
                 Err(_) => break,
             }
         };
+        if is_out && matches!(target, Target::Python { .. }) && step.python_probe() {
+            if let Some(id) = line
+                .strip_prefix("TEZGAH_ENV:")
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                e.python_environment = Some(id.to_owned());
+                continue;
+            }
+        }
         if is_out && matches!(target, Target::Cargo { .. }) {
             if let Ok(v) = serde_json::from_str::<Value>(&line) {
                 if v["reason"] == "compiler-artifact"
@@ -483,12 +498,13 @@ fn make_job_dir(root: &Path, path: &Path) -> AppResult<()> {
 }
 
 pub fn execute(
-    root: &Path,
+    workspace: &crate::archive::Workspace,
     plan: &Plan,
     cancel: &CancelToken,
     r: Reporter,
 ) -> BuildResult<Vec<PathBuf>> {
     cancel.checkpoint()?;
+    let root = &workspace.root;
     // Lock through output validation: two overlapping builds must not certify each other's files.
     let _guard = build_lock(root)?;
     let mut before = std::collections::HashMap::new();
@@ -552,9 +568,33 @@ pub fn execute(
         }
         Target::Cargo { quick_dir: None } => {}
     }
-    let mut e = Evidence::default();
+    let mut e = Evidence {
+        shared_zip: workspace.shared(),
+        ..Default::default()
+    };
+    let mut folder_stamp = None;
     for step in &plan.steps {
         invoke(root, step, &plan.target, &mut e, cancel, r)?;
+        if let Target::Python { out, .. } = &plan.target {
+            if step.python_probe() {
+                let environment = e
+                    .python_environment
+                    .as_deref()
+                    .ok_or("Python ortamı doğrulanamadı; paketleme durduruldu.")?;
+                if workspace.shared() {
+                    workspace.prepare_python(plan.mode, environment, cancel, r)?;
+                } else {
+                    folder_stamp = Some(crate::python_stamp::Stamp::prepare(
+                        root,
+                        plan.mode,
+                        out,
+                        environment,
+                        cancel,
+                        r,
+                    )?);
+                }
+            }
+        }
     }
     cancel.checkpoint()?;
     let validation = Instant::now();
@@ -647,6 +687,13 @@ pub fn execute(
             copies.push(target);
         }
         outputs = copies;
+    }
+    if let Some(env) = &e.python_environment {
+        if let Some(stamp) = folder_stamp {
+            stamp.finish(root, env, cancel)?;
+        } else {
+            workspace.finish_python(plan.mode, env, cancel)?;
+        }
     }
     if !e.cargo_fresh.is_empty() {
         r.say(
