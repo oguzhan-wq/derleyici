@@ -1,6 +1,0 @@
-{
-  "profile": "custom",
-  "command": "rustc",
-  "args": ["-O", "main.rs", "-o", "merhaba.exe"],
-  "outputs": ["merhaba.exe"]
-}

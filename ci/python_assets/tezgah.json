@@ -1,9 +1,0 @@
-{
-  "name": "Sepet",
-  "profile": "python",
-  "entry": "main.py",
-  "python_data": [
-    {"source": "girdi/fiyat listesi.json", "dest": "katalog"}
-  ],
-  "python_hidden_imports": ["ornek_kurallar.toptan"]
-}

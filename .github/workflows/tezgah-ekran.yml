@@ -1,0 +1,41 @@
+name: Tezgah ekran goruntusu
+on:
+  push:
+    branches: [deneme/072-uygulama-ekrani]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  screenshot:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: Tezgah-0.7.2-Windows-x64
+          path: verified
+          run-id: 52562150493
+          github-token: ${{github.token}}
+      - name: Capture actual Windows app window
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $setup=(Get-Item 'verified/Tezgah-0.7.2-Kurulum-x64.exe').FullName
+          if ((Get-FileHash $setup).Hash -ne 'e1384218c4c2d8c33286bcdb1d2cb9a02a6cf070db55186e90c67ef4a55c6fd7') { throw 'Installer hash mismatch' }
+          $folder=Join-Path $env:RUNNER_TEMP 'Tezgah Screen'
+          $p=Start-Process -FilePath $setup -ArgumentList "/S /D=$folder" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'Installer failed' }
+          python capture_app_screen.py (Join-Path $folder 'tezgah-masa.exe') 'Tezgah-0.7.2-Ekran.bmp'
+          if ($LASTEXITCODE -ne 0) { throw 'Screenshot failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tezgah-0.7.2-Ekran
+          path: Tezgah-0.7.2-Ekran.bmp
+          if-no-files-found: error
+          retention-days: 7
