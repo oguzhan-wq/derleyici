@@ -2,16 +2,20 @@
 import sys
 
 # -E ignores PYTHONPATH; do not let the project's cwd shadow installed tooling.
-if sys.path and sys.path[0] == "":
+if __name__ == "__main__" and sys.path and sys.path[0] == "":
     sys.path.pop(0)
 
 import hashlib
+import ntpath
 import os
+import struct
 import zlib
 from PyInstaller.archive import readers
+from PyInstaller.loader.pyimod01_archive import ArchiveReadError
 
 CHUNK = 64 * 1024
 TABLE_LIMIT = 8 * 1024 * 1024
+FILE_CODES = {"b", "x", "n", "Z"}
 
 
 class BoundedReader:
@@ -38,15 +42,83 @@ class BoundedReader:
         return self.file.tell()
 
 
+def file_key(name, windows):
+    # Validate the raw name rather than collapsing '.' and '..'. On Windows
+    # both separators and case variants can refer to the same extracted file.
+    if windows:
+        name = name.replace("\\", "/")
+    parts = name.split("/")
+    if (any(part in {"", ".", ".."} for part in parts)
+            or any(ord(char) < 32 for char in name)
+            or (windows and (":" in name or any(p.endswith((".", " ")) for p in parts)))):
+        raise ValueError("invalid archive path")
+    return ntpath.normcase(name) if windows else name
+
+
+class ResourceArchive(readers.CArchiveReader):
+    def __init__(self, filename, windows):
+        self.windows = windows
+        self.files = {}
+        super().__init__(filename)
+
+    def _parse_toc(self, data):
+        # The upstream reader exposes only a dict (later exact duplicates
+        # overwrite earlier records). Guard competing payloads before lookup.
+        names = set()
+        toc = {}
+        options = []
+        cursor = 0
+        while cursor < len(data):
+            entry_size, offset, stored, length, compressed, code = struct.unpack_from(
+                self._TOC_ENTRY_FORMAT, data, cursor)
+            end = cursor + entry_size
+            if entry_size <= self._TOC_ENTRY_LENGTH or end > len(data):
+                raise ValueError("invalid archive table")
+            name = data[cursor + self._TOC_ENTRY_LENGTH:end].rstrip(b"\0").decode("utf-8")
+            cursor = end
+            code = code.decode("ascii")
+            if code == "o":
+                options.append(name)
+                continue
+            if name in names:
+                raise ValueError("duplicate archive entry")
+            names.add(name)
+            if code == "d":  # External PyInstaller MERGE dependency, not a standalone package.
+                raise ValueError("external archive dependency")
+            entry = offset, stored, length, compressed, code
+            toc[name] = entry
+            if code in FILE_CODES:
+                key = file_key(name, self.windows)
+                if key in self.files:
+                    raise ValueError("duplicate archive path")
+                self.files[key] = entry
+        self.data_end = self._end_offset - self._COOKIE_LENGTH - cursor
+        if not 0 <= self._start_offset <= self.data_end:
+            raise ValueError("invalid archive bounds")
+        return toc, options
+
+
+def open_archive(path, *, windows=(os.name == "nt")):
+    if os.path.getsize(path) > 2 * 1024 * 1024 * 1024:
+        raise ValueError("bundle exceeds limit")
+    readers.open = BoundedReader
+    try:
+        return ResourceArchive(path, windows)
+    finally:
+        del readers.open
+
+
 def verify_entry(archive, file, name, size, digest):
-    entry = archive.toc.get(os.path.normpath(name))
+    entry = archive.files.get(file_key(name, archive.windows))
     if entry is None:
         raise ValueError("missing archive entry")
     offset, stored, length, compressed, code = entry
     start = archive._start_offset + offset  # PyInstaller reader's archive bounds
-    if (code != 'x' or size != length or size < 0
+    # PyInstaller writes DATA as 'b' if os.access(source, X_OK) is true.
+    # Windows treats ordinary readable files as executable for that check.
+    if (code not in {"x", "b"} or size != length or size < 0
             or not 0 <= stored <= size + 1024 * 1024
-            or not 0 <= start <= archive._end_offset - stored
+            or not archive._start_offset <= start <= archive.data_end - stored
             or compressed not in (0, 1)):
         raise ValueError("invalid archive entry")
     file.seek(start)
@@ -89,13 +161,7 @@ def main():
         raise ValueError("invalid verification request")
     # The generated executable is trusted tooling output; still cap reads and
     # extraction buffers so malformed entries cannot allocate unbounded memory.
-    if os.path.getsize(path) > 2 * 1024 * 1024 * 1024:
-        raise ValueError("bundle exceeds limit")
-    readers.open = BoundedReader
-    try:
-        archive = readers.CArchiveReader(path)
-    finally:
-        del readers.open
+    archive = open_archive(path)
     with open(path, "rb") as file:
         for i in range(0, len(entries), 3):
             path, size, digest = entries[i:i+3]
@@ -103,8 +169,9 @@ def main():
     print("TEZGAH_DATA_VERIFIED")
 
 
-try:
-    main()
-except (OSError, ValueError, KeyError, zlib.error) as error:
-    print(f"ERROR: python_data verification failed: {error}", file=sys.stderr)
-    raise SystemExit(1)
+if __name__ == "__main__":
+    try:
+        main()
+    except (ArchiveReadError, OSError, ValueError, struct.error, zlib.error) as error:
+        print(f"ERROR: python_data verification failed: {error}", file=sys.stderr)
+        raise SystemExit(1)

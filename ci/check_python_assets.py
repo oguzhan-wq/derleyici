@@ -4,6 +4,8 @@ python ci/check_python_assets.py --cli target/release/tezgah.exe [--zip]
 Only temporary, explicitly enumerated input files are built. Requires PyInstaller 6.
 """
 import argparse
+import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13,6 +15,8 @@ import tempfile
 from unittest.mock import patch
 import zipfile
 
+from PyInstaller.archive.writers import CArchiveWriter
+
 from check_builds import EXE, REPO, require, run_cli, sha256
 
 FIXTURE = REPO / "ci/python_assets"
@@ -21,6 +25,51 @@ FILES = ("main.py", "tezgah.json", ASSET,
          "ornek_kurallar/__init__.py", "ornek_kurallar/toptan.py")
 PLUGIN = "ornek_kurallar.toptan"
 BINARY = "Sepet" + EXE
+
+
+class RawNamesWriter(CArchiveWriter):
+    """Real CArchive encoding; skip path cleanup to test malformed raw names."""
+
+    def _write_entry(self, file, entry):
+        name, payload, compressed, code = entry
+        return self._write_blob(file, payload, name, code, compress=compressed)
+
+
+def archive_cases(root):
+    spec = importlib.util.spec_from_file_location("verify_python_data", REPO / "src/verify_python_data.py")
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    path = root / "archive.pkg"
+    name = "katalog\\fiyat listesi.json"
+    data = b'{"discount": 10}'
+    digest = hashlib.sha256(data).hexdigest()
+    for code in ("x", "b"):
+        RawNamesWriter(str(path), [(name, data, True, code)], pylib_name="python.dll")
+        archive = verifier.open_archive(path, windows=True)
+        with path.open("rb") as file:
+            verifier.verify_entry(archive, file, "Katalog/fiyat listesi.json", len(data), digest)
+            try:
+                verifier.verify_entry(archive, file, name, len(data), "0" * 64)
+            except ValueError as error:
+                require(str(error) == "content mismatch", repr(error))
+            else:
+                raise AssertionError("CArchive içeriğinin özeti denetlenmedi.")
+
+    for bad, message in ((name, "duplicate archive entry"),
+                         ("Katalog/fiyat listesi.json", "duplicate archive path"),
+                         ("katalog/../fiyat listesi.json", "invalid archive path"),
+                         ("C:\\katalog\\fiyat listesi.json", "invalid archive path"),
+                         ("katalog/fiyat listesi.json.", "invalid archive path")):
+        RawNamesWriter(str(path), [(name, data, True, "b"), (bad, data, False, "x")],
+                       pylib_name="python.dll")
+        try:
+            verifier.open_archive(path, windows=True)
+        except ValueError as error:
+            require(str(error) == message, repr(error))
+        else:
+            raise AssertionError(f"Bozuk CArchive kaydı kabul edildi: {bad!r}")
+    print("Windows CArchive: normal/çalıştırılabilir veri, yanlış içerik, çift kayıt ve kaçış doğrulandı.",
+          flush=True)
 
 
 def copy_project(project):
@@ -200,6 +249,7 @@ def main():
             os.environ.pop(key, None)
         os.environ["LOCALAPPDATA" if os.name == "nt" else "XDG_CACHE_HOME"] = str(root / "i")
         os.environ["PYINSTALLER_CONFIG_DIR"] = str(root / "pyi")
+        archive_cases(root)
         folder_cases(cli, root)
         reject_cases(cli, root)
         if args.zip:
