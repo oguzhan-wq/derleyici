@@ -12,6 +12,26 @@ Gerekirse proje kökünde UTF-8 kodlu bir `tezgah.json` oluşturun. Yoksa Tezgâ
 
 Node CLI için `profile` değerini `node`, `entry` değerini `dist/cli.cjs` gibi bir giriş noktası yapın. Bağımlı çok dosyalı projede CommonJS paketini önceden üretin veya projeye yerel esbuild’i kurun. Native eklentiler, dosyadan şablon okuma ve dinamik import için proje düzeyinde ayrıca paketleme ayarı gerekebilir.
 
+## Python: paket dosyaları ve dinamik modüller
+
+```json
+{
+  "profile": "python",
+  "entry": "main.py",
+  "name": "Siparis",
+  "python_data": [
+    {"source": "assets/fiyat.csv", "dest": "assets"}
+  ],
+  "python_hidden_imports": ["uygulama.rapor"]
+}
+```
+
+`source` proje köküne göre mevcut bir dosyadır; klasör, dış yol ve bağlantı paketlenmez. `dest` paket içindeki klasördür; dosya adını değiştirmez. Örnekte uygulama dosyayı `Path(__file__).resolve().parent / "assets" / "fiyat.csv"` üzerinden açabilir. `python_hidden_imports` kurulmuş veya proje içerisindeki modülleri analiz listesine ekler; bağımlılık yüklemez.
+
+Açık veri dosyaları, derleme sırasında doğrulanmış ayrı kopyalardan paketlenir. Bu paketlerde ara PyInstaller çalışması yeniden kullanılmadığı için tekrarlı ZIP hız ölçümleri aynı şekilde geçerli değildir. Derleme çıktısı üretilmeden önce belirtilen ek dosya doğrulanır.
+
+Yalnızca dağıtılmasını istediğin dosyaları açıkça yaz. Anahtarlar, gizli ortam dosyaları ve kişisel veriler paket listesine eklenmemelidir. [PyInstaller çalışma zamanı dosya yolları](https://pyinstaller.org/en/stable/runtime-information.html).
+
 ## Rust ve CMake
 
 ```json

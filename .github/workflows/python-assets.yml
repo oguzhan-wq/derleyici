@@ -1,0 +1,41 @@
+name: Python paket kaynaklari
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/python-assets.yml'
+      - 'ci/check_python_assets.py'
+      - 'ci/python_assets/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+permissions:
+  contents: read
+
+jobs:
+  packaged-resources:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Build CLI and install pinned packager
+        shell: pwsh
+        run: |
+          cargo +stable build --locked --release --bin tezgah
+          if ($LASTEXITCODE) { throw 'CLI build failed.' }
+          python -m pip install --only-binary=:all: pyinstaller==6.22.3 pyinstaller-hooks-contrib==2026.11
+          if ($LASTEXITCODE) { throw 'PyInstaller setup failed.' }
+      - name: Verify packaged data and dynamic imports
+        shell: pwsh
+        run: |
+          python -u ci/check_python_assets.py --cli target/release/tezgah.exe --zip
+          if ($LASTEXITCODE) { throw 'Resource or dynamic import validation failed.' }

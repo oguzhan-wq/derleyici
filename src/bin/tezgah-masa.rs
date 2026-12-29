@@ -169,6 +169,67 @@ mod runner {
         pub kind: ArtifactKind,
         pub paths: Vec<PathBuf>,
     }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum OutputAction {
+        Locate,
+        CopyPath,
+    }
+    impl OutputAction {
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::Locate => "Dosya konumu",
+                Self::CopyPath => "Yolu kopyala",
+            }
+        }
+    }
+    // Menu labels are only for display. The full, literal path is kept
+    // separately and never reconstructed from menu text or the build log.
+    pub fn output_choice(index: usize, path: &Path) -> String {
+        let text = path.to_string_lossy();
+        let label = if text.chars().count() <= 84 {
+            text.into_owned()
+        } else {
+            let left: String = text.chars().take(27).collect();
+            let right: String = text
+                .chars()
+                .rev()
+                .take(55)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            format!("{left}…{right}")
+        };
+        format!("{}. {}", index + 1, label.replace('&', "&&"))
+    }
+
+    // A verified result can disappear before the user deliberately copies it.
+    // Never use a path from an older result or follow a replacement link.
+    pub fn live_output_path(path: &Path, kind: ArtifactKind) -> Result<&str, &'static str> {
+        if !local_path(path) {
+            return Err("Geçerli yerel çıktı yolu bulunamadı.");
+        }
+        let meta = path
+            .symlink_metadata()
+            .map_err(|_| "Çıktı taşınmış veya silinmiş.")?;
+        #[cfg(windows)]
+        let reparse = {
+            use std::os::windows::fs::MetadataExt;
+            meta.file_attributes() & 0x400 != 0
+        };
+        #[cfg(not(windows))]
+        let reparse = false;
+        if reparse
+            || meta.file_type().is_symlink()
+            || match kind {
+                ArtifactKind::Files => !meta.is_file(),
+                ArtifactKind::ApplicationDirectory => !meta.is_dir(),
+            }
+        {
+            return Err("Çıktı artık beklenen yerel dosya veya klasör değil.");
+        }
+        path.to_str().ok_or("Çıktı yolu okunamadı.")
+    }
     #[derive(Debug, PartialEq, Eq)]
     pub enum Completion {
         Finished(Option<Artifacts>),
@@ -337,6 +398,17 @@ mod runner {
         }
         pub fn current(&self) -> Option<&Artifacts> {
             self.current.as_ref()
+        }
+        pub fn selected_path(
+            &self,
+            expected: &Artifacts,
+            index: usize,
+        ) -> Option<(&Path, ArtifactKind)> {
+            let current = self
+                .current
+                .as_ref()
+                .filter(|current| *current == expected)?;
+            Some((current.paths.get(index)?.as_path(), current.kind))
         }
         pub fn previous(&self) -> Option<&str> {
             if self.current.is_none() && self.report.is_some() {
@@ -1083,6 +1155,76 @@ mod runner {
         }
 
         #[test]
+        fn copy_selector_only_returns_a_current_verified_item_by_index() {
+            let (result, paths) = example();
+            let mut history = History::default();
+            let summary = parse(&result, true).0;
+            let stats = stats(Selection::default(), summary.metrics.clone());
+            let verified = summary.finish(true, Some(0), Some(Mode::Standard), 0);
+            history.record(&stats, &verified);
+            let snapshot = history.current().unwrap().clone();
+            assert_eq!(
+                history.selected_path(&snapshot, 0),
+                Some((paths[0].as_path(), ArtifactKind::Files))
+            );
+            assert_eq!(
+                history.selected_path(&snapshot, 1),
+                Some((paths[1].as_path(), ArtifactKind::Files))
+            );
+            assert!(history.selected_path(&snapshot, 2).is_none());
+            assert!(output_choice(0, &paths[0]).ends_with("ödev && not.exe"));
+            let long = paths[0]
+                .parent()
+                .unwrap()
+                .join(format!("{} & son.exe", "ö".repeat(240)));
+            let label = output_choice(10, &long);
+            assert!(
+                label.starts_with("11. ") && label.contains('…') && label.ends_with("&& son.exe")
+            );
+            assert!(label.chars().count() < 96);
+            assert_eq!(OutputAction::CopyPath.label(), "Yolu kopyala");
+            assert_eq!(OutputAction::Locate.label(), "Dosya konumu");
+            history.record(&stats, &Err("Yeni çalışma başarısız".into()));
+            assert!(history.previous().is_some());
+            assert!(history.selected_path(&snapshot, 0).is_none());
+            history.clear(true);
+            history.record(&stats, &Err("Başka kaynak".into()));
+            assert!(history.previous().is_none() && history.selected_path(&snapshot, 1).is_none());
+        }
+
+        #[test]
+        fn path_payload_is_exact_and_matches_the_current_filesystem_kind() {
+            let tmp = CancelFile::reserve().unwrap();
+            let path = tmp.dir.join("Öğrenci & Güncel.exe");
+            let dir = tmp.dir.join("Öğrenci klasörü");
+            fs::write(&path, b"expected").unwrap();
+            fs::create_dir(&dir).unwrap();
+            assert_eq!(
+                live_output_path(&path, ArtifactKind::Files).ok(),
+                path.to_str()
+            );
+            assert_eq!(
+                live_output_path(&dir, ArtifactKind::ApplicationDirectory).ok(),
+                dir.to_str()
+            );
+            assert!(live_output_path(&dir, ArtifactKind::Files).is_err());
+            assert!(live_output_path(&path, ArtifactKind::ApplicationDirectory).is_err());
+            assert!(
+                live_output_path(Path::new(r"\\share\paket.exe"), ArtifactKind::Files).is_err()
+            );
+            #[cfg(unix)]
+            {
+                let renamed = tmp.dir.join("yer-değiştiren.exe");
+                std::os::unix::fs::symlink(&path, &renamed).unwrap();
+                assert!(live_output_path(&renamed, ArtifactKind::Files).is_err());
+                fs::remove_file(renamed).unwrap();
+            }
+            fs::remove_file(&path).unwrap();
+            assert!(live_output_path(&path, ArtifactKind::Files).is_err());
+            fs::remove_dir(dir).unwrap();
+        }
+
+        #[test]
         fn stage_export_is_bounded_and_quick_directory_replaces_older_receipt() {
             let mut metrics = Metrics::default();
             for n in 0..40 {
@@ -1462,6 +1604,7 @@ mod gui {
     const REPORT: i32 = 121;
     const PREVIOUS: i32 = 122;
     const REUSE: i32 = 123;
+    const COPY_PATH: i32 = 124;
     const INK: u32 = 0x292821;
     const MUTED: u32 = 0x696960;
     const TEAL: u32 = 0x655007;
@@ -1632,23 +1775,28 @@ mod gui {
             ShowWindow(button, if visible { 8 } else { 0 });
         }
         let (show, label) = HISTORY.with(|slot| match slot.borrow().current() {
-            Some(out) if out.paths.len() > 1 => {
-                let prefix = if out.mode == Mode::Quick {
-                    "Deneme"
-                } else {
-                    "Çıktılar"
-                };
-                (true, format!("{prefix} ({})…", out.paths.len()))
-            }
+            Some(out) if out.paths.len() > 1 => (true, format!("Konumlar ({})…", out.paths.len())),
             Some(out) if out.kind == ArtifactKind::ApplicationDirectory => {
-                (true, "Deneme klasörü".into())
+                (true, "Klasörün konumu".into())
             }
-            Some(out) if out.mode == Mode::Quick => (true, "Denemeyi göster".into()),
-            Some(_) => (true, "Çıktıyı göster".into()),
-            None => (false, "Çıktıyı göster".into()),
+            Some(_) => (true, OutputAction::Locate.label().into()),
+            None => (false, OutputAction::Locate.label().into()),
         });
+        let verified = !busy() && show;
+        let copy_path = GetDlgItem(h, COPY_PATH);
+        set(
+            copy_path,
+            if HISTORY.with(|s| s.borrow().current().is_some_and(|o| o.paths.len() > 1)) {
+                "Yolu kopya&la…"
+            } else {
+                "Yolu kopya&la"
+            },
+        );
+        EnableWindow(copy_path, verified as i32);
+        ShowWindow(copy_path, if verified { 8 } else { 0 });
+        ShowWindow(GetDlgItem(h, STOP), if verified { 0 } else { 8 });
         let button = GetDlgItem(h, REVEAL);
-        EnableWindow(button, (!busy() && show) as i32);
+        EnableWindow(button, verified as i32);
         set(button, &label);
         InvalidateRect(h, null(), 0);
     }
@@ -1766,18 +1914,19 @@ mod gui {
         }
     }
 
-    // Transfer only a pre-redacted report, and only on a deliberate click
-    // or keyboard command. Windows owns the HGLOBAL after a successful set.
+    // Only explicit copy actions call this. Reports are pre-redacted;
+    // the separate path action copies exactly one verified location.
+    // Windows owns the HGLOBAL after a successful transfer.
     unsafe fn put_clipboard(h: H, text: &str) -> Result<(), &'static str> {
         let data = wide(text);
         let buf = GlobalAlloc(0x42, data.len() * 2); // GMEM_MOVEABLE | GMEM_ZEROINIT
         if buf == 0 {
-            return Err("Rapor için bellek ayrılamadı.");
+            return Err("Panoya kopyalamak için bellek ayrılamadı.");
         }
         let p = GlobalLock(buf);
         if p.is_null() {
             GlobalFree(buf);
-            return Err("Rapor yazılamadı.");
+            return Err("Pano verisi hazırlanamadı.");
         }
         std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
         GlobalUnlock(buf);
@@ -1789,7 +1938,7 @@ mod gui {
         CloseClipboard();
         if !ok {
             GlobalFree(buf);
-            return Err("Rapor panoya kopyalanamadı.");
+            return Err("Pano verisi kopyalanamadı.");
         }
         Ok(())
     }
@@ -1818,67 +1967,96 @@ mod gui {
         );
     }
 
-    // Ask Explorer to select a filesystem item by PIDL. Never run the built
-    // file, pass its name as a command, or trust a path extracted from a log.
-    unsafe fn reveal(h: H) {
+    unsafe fn output_action(h: H, action: OutputAction) {
         if busy() {
             return;
         }
         let Some(output) = HISTORY.with(|slot| slot.borrow().current().cloned()) else {
             return;
         };
-        let items = output.paths;
+        let items = &output.paths;
         if items.is_empty() {
             return;
         }
-        let path = if items.len() == 1 {
-            &items[0]
+        let index = if items.len() == 1 {
+            0
         } else {
             let menu = CreatePopupMenu();
             if menu == 0 {
                 popup(h, "Çıktı listesi açılamadı. Yollar işlem günlüğünde.");
                 return;
             }
-            for (i, item) in items.iter().enumerate() {
-                let name = item.display().to_string().replace('&', "&&");
-                AppendMenuW(menu, 0, i + 1, wide(&name).as_ptr());
-            }
-            let mut r = Rect::default();
-            GetWindowRect(GetDlgItem(h, REVEAL), &mut r);
-            let choice = TrackPopupMenu(menu, 0x012a, r.r, r.t, 0, h, null());
-            DestroyMenu(menu);
-            if choice == 0 || choice as usize > items.len() {
+            let created = AppendMenuW(menu, 0x3, 0, wide(action.label()).as_ptr()) != 0
+                && AppendMenuW(menu, 0x800, 0, null()) != 0
+                && items.iter().enumerate().all(|(i, item)| {
+                    AppendMenuW(menu, 0, i + 1, wide(&output_choice(i, item)).as_ptr()) != 0
+                });
+            if !created {
+                DestroyMenu(menu);
+                popup(h, "Çıktı listesi açılamadı. Yollar işlem günlüğünde.");
                 return;
             }
-            &items[choice as usize - 1]
+            let mut r = Rect::default();
+            let anchor = if action == OutputAction::CopyPath {
+                COPY_PATH
+            } else {
+                REVEAL
+            };
+            if GetWindowRect(GetDlgItem(h, anchor), &mut r) == 0 {
+                DestroyMenu(menu);
+                return;
+            }
+            let choice = TrackPopupMenu(menu, 0x01aa, r.r, r.t, 0, h, null());
+            DestroyMenu(menu);
+            if choice == 0 {
+                return;
+            }
+            choice as usize - 1
         };
-        if !(match output.kind {
-            ArtifactKind::Files => path.is_file(),
-            ArtifactKind::ApplicationDirectory => path.is_dir(),
-        }) {
-            popup(
-                h,
-                &format!("Çıktı taşınmış veya silinmiş:\n{}", path.display()),
-            );
+        // Native menus may pump messages. Recheck the selected run after
+        // dismissal; a later failure, source change or build invalidates it.
+        if busy() {
             return;
         }
+        let Some((path, kind)) = HISTORY.with(|s| {
+            s.borrow()
+                .selected_path(&output, index)
+                .map(|(p, k)| (p.to_owned(), k))
+        }) else {
+            return;
+        };
+        let path = match live_output_path(&path, kind) {
+            Ok(value) => value,
+            Err(e) => {
+                popup(h, &format!("{e}\n{}", path.display()));
+                return;
+            }
+        };
+        if action == OutputAction::CopyPath {
+            if let Err(e) = put_clipboard(h, path) {
+                popup(h, e);
+            } else {
+                log(
+                    h,
+                    "\r\nTam çıktı yolu panoya kopyalandı. Derlenen dosya çalıştırılmadı.\r\n",
+                );
+            }
+        } else {
+            show_location(h, path);
+        }
+    }
+
+    // Ask Explorer to highlight a filesystem item by PIDL. Never run the
+    // file, pass its name as a command, or use a path extracted from a log.
+    unsafe fn show_location(h: H, path: &str) {
         let mut item = 0;
-        let parse = SHParseDisplayName(
-            wide(&path.to_string_lossy()).as_ptr(),
-            0,
-            &mut item,
-            0,
-            null_mut(),
-        );
+        let parse = SHParseDisplayName(wide(path).as_ptr(), 0, &mut item, 0, null_mut());
         let opened = parse >= 0 && item != 0 && SHOpenFolderAndSelectItems(item, 0, null(), 0) >= 0;
         if item != 0 {
             CoTaskMemFree(item);
         }
         if !opened {
-            popup(
-                h,
-                &format!("Dosya Gezgini açılamadı. Çıktı yolu:\n{}", path.display()),
-            );
+            popup(h, &format!("Dosya Gezgini açılamadı. Çıktı yolu:\n{path}"));
         }
     }
 
@@ -2197,6 +2375,7 @@ mod gui {
                     for item in &out.paths {
                         log(h, &format!("{kind}: {}\r\n", item.display()));
                     }
+                    log(h, "\r\nKonum düğmesi Dosya Gezgini’nde çıktıyı seçer. Yolu kopyala (Ctrl+Shift+E) tam yolu panoya alır.\r\n");
                     let quick = out.mode == Mode::Quick;
                     let title = if quick {
                         let note = if out.kind == ArtifactKind::ApplicationDirectory {
@@ -2337,6 +2516,7 @@ mod gui {
         place(REPORT, dp(28), footer, dp(155), dp(36));
         place(PREVIOUS, dp(191), footer, dp(142), dp(36));
         place(STOP, w - dp(294), footer, dp(94), dp(36));
+        place(COPY_PATH, w - dp(320), footer, dp(121), dp(36));
         place(REVEAL, w - dp(190), footer, dp(162), dp(36));
         InvalidateRect(h, null(), 0);
     }
@@ -2452,9 +2632,10 @@ mod gui {
                 control(h, "BUTTON", REPORT, "Rap&oru kopyala", 0xb, 1);
                 control(h, "BUTTON", PREVIOUS, "&Önceki başarı", 0xb, 1);
                 control(h, "BUTTON", STOP, "D&urdur", 0xb, 1);
-                control(h, "BUTTON", REVEAL, "Çıktıyı göster", 0xb, 1);
+                control(h, "BUTTON", COPY_PATH, "Yolu kopya&la", 0xb, 1);
+                control(h, "BUTTON", REVEAL, "Dosya konumu", 0xb, 1);
                 SendMessageW(out, 0xc5, 400000, 0);
-                if (PATH..=REUSE).any(|id| GetDlgItem(h, id) == 0) {
+                if (PATH..=COPY_PATH).any(|id| GetDlgItem(h, id) == 0) {
                     return -1;
                 }
                 update_actions(h);
@@ -2528,7 +2709,8 @@ mod gui {
                     match id {
                         DIR => folder(h),
                         PASTE => paste(h),
-                        REVEAL => reveal(h),
+                        REVEAL => output_action(h, OutputAction::Locate),
+                        COPY_PATH => output_action(h, OutputAction::CopyPath),
                         REPORT => copy_report(h),
                         PREVIOUS => show_previous(h),
                         REUSE => reset_selection(h, id),
@@ -2615,7 +2797,8 @@ mod gui {
             (true, 0x4f) if shift => archive(h),
             (true, 0x4f) => folder(h),
             (true, 0x50) => begin(h, Job::Plan),
-            (true, 0x45) => reveal(h),
+            (true, 0x45) if shift => output_action(h, OutputAction::CopyPath),
+            (true, 0x45) => output_action(h, OutputAction::Locate),
             (true, 0x43) if shift => copy_report(h),
             (true, 0x48) => show_previous(h),
             (false, 0x74) => begin(h, Job::Build),
@@ -2625,6 +2808,7 @@ mod gui {
             (false, 0x0d) => {
                 if [
                     PASTE, DIR, ARCHIVE, REUSE, PLAN, BUILD, DOCTOR, REVEAL, REPORT, PREVIOUS,
+                    COPY_PATH,
                 ]
                 .iter()
                 .any(|id| GetDlgItem(h, *id) == focus)
@@ -2782,6 +2966,7 @@ mod gui {
             let enabled = |id| IsWindowEnabled(child(id)) != 0;
             let checked = || SendMessageW(child(REUSE), 0xf0, 0, 0) == 1;
             assert!(!enabled(REVEAL) && !visible(REPORT) && !visible(PREVIOUS));
+            assert!(!visible(COPY_PATH) && !enabled(COPY_PATH) && visible(STOP));
             assert!(!visible(REUSE) && !checked());
             set(child(PATH), r"C:\Ödev\Proje.zip");
             assert!(visible(REUSE) && !checked());
@@ -2819,9 +3004,12 @@ mod gui {
                 paths: vec![r"C:\Ödev\Sonuc.exe".into()],
             }))));
             assert!(enabled(REVEAL) && visible(REPORT) && enabled(REPORT));
+            assert!(visible(COPY_PATH) && enabled(COPY_PATH) && !visible(STOP));
+            assert_eq!(get(child(COPY_PATH)).replace('&', ""), "Yolu kopyala");
             assert!(!visible(PREVIOUS));
             complete(Err("Kaynak okunamadı".to_string()));
             assert!(!enabled(REVEAL) && visible(REPORT) && visible(PREVIOUS));
+            assert!(!visible(COPY_PATH) && !enabled(COPY_PATH) && visible(STOP));
             assert!(get(child(STATUS_LABEL)).contains("başarısız"));
             HISTORY.with(|slot| {
                 let history = slot.borrow();
@@ -2837,10 +3025,13 @@ mod gui {
             };
             assert!(bounds(REPORT).r < bounds(PREVIOUS).l);
             assert!(bounds(PREVIOUS).r < bounds(STOP).l);
+            assert!(bounds(REPORT).r < bounds(COPY_PATH).l);
+            assert!(bounds(COPY_PATH).r < bounds(REVEAL).l);
             set(child(PATH), r"C:\Farkli");
             assert!(!visible(REUSE) && !visible(REPORT) && !visible(PREVIOUS));
             complete(Err("Başka proje".to_string()));
             assert!(!enabled(REVEAL) && !visible(PREVIOUS));
+            assert!(!visible(COPY_PATH) && !enabled(COPY_PATH));
             let go = PROFILES.iter().position(|(name, _)| *name == "go").unwrap();
             SendMessageW(child(PROFILE), 0x14e, go, 0); // CB_SETCURSEL
             SendMessageW(h, 0x111, (1 << 16) | PROFILE as usize, child(PROFILE));

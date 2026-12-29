@@ -1,4 +1,4 @@
-use crate::{native_path, tool, AppResult};
+use crate::{native_path, python_resources, tool, AppResult};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -19,6 +19,8 @@ struct Config {
     command: Option<String>,
     args: Vec<String>,
     outputs: Vec<String>,
+    python_data: Vec<python_resources::DataSpec>,
+    python_hidden_imports: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +69,7 @@ pub enum Target {
     Python {
         out: PathBuf,
         app_dir: Option<PathBuf>,
+        resources: python_resources::Set,
     },
     Sea {
         out: PathBuf,
@@ -127,7 +130,26 @@ for pkg in sorted(packages):
 if dynamic:
     print('TEZGAH_DYNAMIC_IMPORTS')
 print('TEZGAH_ENV:'+h.hexdigest())"#;
+const PYTHON_DATA_VERIFY: &str = include_str!("verify_python_data.py");
 impl Step {
+    pub fn python_resource_check(&self) -> bool {
+        self.args.iter().any(|arg| arg == PYTHON_DATA_VERIFY)
+    }
+    pub fn resource_check(&self, output: &Path, checks: Vec<String>) -> Self {
+        let mut args: Vec<_> = self
+            .args
+            .iter()
+            .take_while(|arg| *arg != "-m")
+            .cloned()
+            .collect();
+        args.extend(["-E", "-B", "-X", "utf8", "-c", PYTHON_DATA_VERIFY].map(str::to_owned));
+        args.push(output.to_string_lossy().into_owned());
+        args.extend(checks);
+        Self {
+            program: self.program.clone(),
+            args,
+        }
+    }
     pub fn python_probe(&self) -> bool {
         self.args.last().is_some_and(|s| s == PYTHON_PROBE)
     }
@@ -204,6 +226,17 @@ fn read_config<T: serde::de::DeserializeOwned>(root: &Path, name: &str) -> AppRe
     }
     let data = fs::read_to_string(path).map_err(|e| e.to_string())?;
     serde_json::from_str(data.trim_start_matches('\u{feff}')).map_err(|e| format!("{name}: {e}"))
+}
+pub fn verify_python_resources(root: &Path, resources: &python_resources::Set) -> AppResult<()> {
+    if !resources.is_empty() {
+        let current: Config = read_config(root, "tezgah.json")?;
+        if current.python_data != resources.source_specs
+            || current.python_hidden_imports != resources.imports
+        {
+            return Err("python_data/python_hidden_imports: tezgah.json paketleme sırasında değişti. Tekrar derleyin.".into());
+        }
+    }
+    Ok(())
 }
 fn select(root: &Path, c: &Config, requested: &str) -> AppResult<String> {
     if requested != "auto" {
@@ -299,6 +332,11 @@ pub fn make(
         Config::default()
     };
     let profile = select(root, &c, requested)?;
+    if profile != "python" && (!c.python_data.is_empty() || !c.python_hidden_imports.is_empty()) {
+        return Err(
+            "python_data/python_hidden_imports yalnızca Python profilinde kullanılabilir.".into(),
+        );
+    }
     if reuse_zip && profile != "python" {
         return Err("--reuse-zip yalnızca Python ZIP dosyaları ile kullanılabilir.".into());
     }
@@ -520,6 +558,15 @@ pub fn make(
             let name = name
                 .strip_suffix(std::env::consts::EXE_SUFFIX)
                 .unwrap_or(&name);
+            let resources =
+                python_resources::Set::new(root, &dir, c.python_data, c.python_hidden_imports)?;
+            let (work, spec) = resources.scratch_dirs().unwrap_or_else(|| {
+                if quick {
+                    (".tezgah/py-work-quick".into(), ".tezgah/spec-quick".into())
+                } else {
+                    (".tezgah/py-work".into(), ".tezgah/spec".into())
+                }
+            });
             s.args.extend(
                 [
                     "-m",
@@ -530,31 +577,19 @@ pub fn make(
                     "--distpath",
                     &dir.to_string_lossy(),
                     "--workpath",
-                    if quick {
-                        ".tezgah/py-work-quick"
-                    } else {
-                        ".tezgah/py-work"
-                    },
+                    &work.to_string_lossy(),
                     "--specpath",
-                    if quick {
-                        ".tezgah/spec-quick"
-                    } else {
-                        ".tezgah/spec"
-                    },
+                    &spec.to_string_lossy(),
                     "--name",
                     name,
-                    &src.to_string_lossy(),
                 ]
                 .map(str::to_owned),
             );
             let (out, app_dir) = if quick {
                 let app_dir = dir.join(name);
                 // PyInstaller 6+ bundle convention; require the sidecar runtime during verification.
-                let index = s.args.len() - 1;
-                s.args.splice(
-                    index..index,
-                    ["--contents-directory".to_owned(), "_internal".to_owned()],
-                );
+                s.args
+                    .extend(["--contents-directory".to_owned(), "_internal".to_owned()]);
                 (
                     app_dir.join(out.file_name().expect("generated name")),
                     Some(app_dir),
@@ -562,6 +597,7 @@ pub fn make(
             } else {
                 (out, None)
             };
+            resources.append_args(&mut s.args, &src.to_string_lossy())?;
             steps.push(s);
             (
                 if quick {
@@ -569,7 +605,11 @@ pub fn make(
                 } else {
                     "Python / PyInstaller • tek dosya"
                 },
-                Target::Python { out, app_dir },
+                Target::Python {
+                    out,
+                    app_dir,
+                    resources,
+                },
             )
         }
         "node" => {

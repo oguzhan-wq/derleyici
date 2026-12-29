@@ -4,6 +4,7 @@ mod cache_status;
 mod engine;
 mod golang;
 mod profile;
+mod python_resources;
 mod python_stamp;
 
 use profile::{Mode, Target};

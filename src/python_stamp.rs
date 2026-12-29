@@ -40,7 +40,7 @@ fn inspect(path: &Path) -> BuildResult<Option<fs::Metadata>> {
     }
 }
 
-fn excluded(name: &str) -> bool {
+pub(crate) fn excluded(name: &str) -> bool {
     matches!(
         name,
         ".tezgah"
@@ -134,7 +134,11 @@ fn files(base: &Path, cancel: &CancelToken) -> BuildResult<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn fingerprint(root: &Path, environment: &str, cancel: &CancelToken) -> BuildResult<[u8; 32]> {
+pub(crate) fn fingerprint(
+    root: &Path,
+    environment: &str,
+    cancel: &CancelToken,
+) -> BuildResult<[u8; 32]> {
     let mut hash = Sha256::new();
     hash.update(b"tezgah-python-folder-v1\0");
     hash.update(env!("CARGO_PKG_VERSION"));

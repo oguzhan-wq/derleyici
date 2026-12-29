@@ -1,4 +1,4 @@
-# Tezgâh 0.5.0
+# Tezgâh 0.6.0
 
 Tezgâh, proje türünü algılayan yerel bir derleme ve paketleme yöneticisidir. Kendi derleyicilerini icat etmez; yerelde kurulu araçları çalıştırır. Proje içeriğini sunucuya yüklemez. Derleme aracı kendi bağımlılıklarını indirmeye çalışabilir.
 
@@ -21,6 +21,10 @@ Tezgâh, proje türünü algılayan yerel bir derleme ve paketleme yöneticisidi
 | Başka araç | `tezgah.json` içinde komut, argümanlar ve çıktı yolları | Projeye göre |
 
 APK üretmek, herhangi bir masaüstü projesini Android’e taşımak değildir. Python ve Node masaüstü projelerinin Android’e derlenebilmesi için Android’e uygun proje yapısı veya özel paketleyici gerekir. Geçersiz kaynak sessizce değiştirilmez ve başarısız iş başarılı sayılmaz. İmzalı dağıtım için ilgili platformun imzalama süreci ayrıca gerekir.
+
+### Python uygulamasının ek dosyaları
+
+Şablon, CSV veya görsel gibi gerekli proje dosyalarını `tezgah.json` içindeki `python_data` listesinde tek tek yaz. Uygulama içinden adı dinamik seçilen modüller için `python_hidden_imports` kullan. [Python paket profili ve örnek](docs/PROFILLER.md).
 
 ### Aynı Python ZIP’ini yeniden derleme
 

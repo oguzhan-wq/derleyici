@@ -91,6 +91,7 @@ struct Evidence {
     shared_zip: bool,
     python_environment: Option<String>,
     python_dynamic_imports: bool,
+    python_data_verified: bool,
 }
 
 fn invoke(
@@ -135,6 +136,7 @@ fn step_stage(step: &Step, target: &Target) -> &'static str {
         Target::Go { .. } => "Go derleme",
         Target::Python { .. } if step.args.iter().any(|s| s == "-I") => "Python sözdizimi",
         Target::Python { .. } if step.python_probe() => "Python ortamı",
+        Target::Python { .. } if step.python_resource_check() => "Python veri doğrulama",
         Target::Python { .. } => "Python paketleme",
         Target::Sea { .. } if step.args.first().is_some_and(|s| s == "--check") => "Node sözdizimi",
         Target::Sea { .. } if step.args.first().is_some_and(|s| s == "--build-sea") => {
@@ -144,6 +146,10 @@ fn step_stage(step: &Step, target: &Target) -> &'static str {
         Target::Android { .. } => "Gradle paketleme",
         Target::Custom(_) => "Özel derleme",
     }
+}
+
+fn stage_is_python_packaging(step: &Step, target: &Target) -> bool {
+    matches!(target, Target::Python { .. }) && step.args.iter().any(|arg| arg == "PyInstaller")
 }
 
 fn invoke_inner(
@@ -218,6 +224,14 @@ fn invoke_inner(
             .env("CCACHE_MAXSIZE", "1G");
     }
     let mut diagnosis = None;
+    let mut missing_python_import = None;
+    if let Target::Python { resources, .. } = target {
+        if !resources.imports.is_empty() && stage_is_python_packaging(step, target) {
+            // PyInstaller can report a missing hidden import but still exit 0.
+            // An inherited FATAL log filter must not hide this evidence.
+            command.env("PYI_LOG_LEVEL", "INFO");
+        }
+    }
     if matches!(target, Target::Python { .. }) {
         command.env("PYTHONUTF8", "1");
         if e.shared_zip {
@@ -286,6 +300,17 @@ fn invoke_inner(
             {
                 e.python_environment = Some(id.to_owned());
                 continue;
+            }
+        }
+        if is_out && step.python_resource_check() && line == "TEZGAH_DATA_VERIFIED" {
+            e.python_data_verified = true;
+            continue;
+        }
+        if stage_is_python_packaging(step, target) {
+            if let Target::Python { resources, .. } = target {
+                if let Some(name) = resources.missing_import(&line) {
+                    missing_python_import.get_or_insert_with(|| name.to_owned());
+                }
             }
         }
         if is_out && matches!(target, Target::Cargo { .. }) {
@@ -362,6 +387,12 @@ fn invoke_inner(
         child.wait().map_err(|e| e.to_string())?
     };
     cancel.checkpoint()?;
+    if let Some(name) = missing_python_import {
+        return Err(format!(
+            "python_hidden_imports: PyInstaller belirtilen modülü bulamadı: {name}"
+        )
+        .into());
+    }
     if !exit.success() {
         let hint = match target {
             Target::Go {..} => "Go 1.18+ ve seçilen dizinde package main ile func main() gerekli. go.mod, bağımlılıklar ve gerekirse tezgah.json içindeki entry yolunu kontrol edin.",
@@ -510,6 +541,16 @@ fn make_job_dir(root: &Path, path: &Path) -> AppResult<()> {
     fs::create_dir(path).map_err(|e| format!("Yeni çıktı klasörü oluşturulamadı: {e}"))
 }
 
+// Configured-resource failures must not leave a visible partial output.
+struct PythonResourceRun(Option<PathBuf>);
+impl Drop for PythonResourceRun {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.0 {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
 pub fn execute(
     workspace: &crate::archive::Workspace,
     plan: &Plan,
@@ -527,6 +568,7 @@ pub fn execute(
     // Lock through output validation: two overlapping builds must not certify each other's files.
     let _guard = build_lock(root)?;
     let mut go_snapshot = None;
+    let mut resource_run = PythonResourceRun(None);
     let mut before = std::collections::HashMap::new();
     match &plan.target {
         Target::Go { out, manifest, .. } => {
@@ -574,7 +616,19 @@ pub fn execute(
                     }
                 }
             }
-            make_job_dir(root, dir)?;
+            if let Target::Python { resources, .. } = &plan.target {
+                if !resources.is_empty() {
+                    let parent = dir.parent().ok_or("Python çıktı üst dizini eksik.")?;
+                    if parent.exists() && contained(root, parent)? != parent {
+                        return Err("Python çıktı üst dizini doğrudan bir klasör olmalı.".into());
+                    }
+                    make_job_dir(root, dir)?;
+                    resource_run.0 = Some(dir.to_owned());
+                }
+            }
+            if resource_run.0.is_none() {
+                make_job_dir(root, dir)?;
+            }
             if let Target::Sea { main, config, .. } = &plan.target {
                 let json = json!({"main":main,"output":out,"disableExperimentalSEAWarning":true});
                 fs::write(config, json.to_string())
@@ -597,9 +651,12 @@ pub fn execute(
         ..Default::default()
     };
     let mut folder_stamp = None;
+    let mut python_resource_source = None;
+    let mut python_resource_snapshot = None;
+    let mut allow_python_reuse = true;
     for step in &plan.steps {
         invoke(root, step, &plan.target, &mut e, cancel, r)?;
-        if let Target::Python { out, .. } = &plan.target {
+        if let Target::Python { out, resources, .. } = &plan.target {
             if step.python_probe() {
                 let environment = e
                     .python_environment
@@ -608,11 +665,22 @@ pub fn execute(
                 if e.python_dynamic_imports {
                     r.say("log", "Python dış kaynak yolu veya düzenlenebilir paket algılandı. Ara dosyalar yeniden kullanılmayacak.");
                 }
-                if workspace.shared() {
+                if resources.has_data() {
+                    r.say("log", "python_data: açıkça seçilen dosyalar bu çalıştırmaya kopyalanacak; Python ara dosyaları yeniden kullanılmayacak.");
+                }
+                allow_python_reuse = !e.python_dynamic_imports && !resources.has_data();
+                crate::profile::verify_python_resources(root, resources)?;
+                python_resource_snapshot = resources.stage(root, cancel)?;
+                if resources.has_data() {
+                    if !workspace.shared() {
+                        python_resource_source =
+                            Some(crate::python_stamp::fingerprint(root, environment, cancel)?);
+                    }
+                } else if workspace.shared() {
                     workspace.prepare_python(
                         plan.mode,
                         environment,
-                        !e.python_dynamic_imports,
+                        allow_python_reuse,
                         cancel,
                         r,
                     )?;
@@ -622,7 +690,7 @@ pub fn execute(
                         plan.mode,
                         out,
                         environment,
-                        !e.python_dynamic_imports,
+                        allow_python_reuse,
                         cancel,
                         r,
                     )?);
@@ -634,7 +702,7 @@ pub fn execute(
     let validation = Instant::now();
     let mut outputs = match &plan.target {
         Target::CMake { .. } => unreachable!("CMake uses target-specific execution"),
-        Target::Cargo { .. } => e.bins.into_iter().collect::<Vec<_>>(),
+        Target::Cargo { .. } => std::mem::take(&mut e.bins).into_iter().collect::<Vec<_>>(),
         Target::Android { dir, .. } => apks(root, dir)?,
         Target::Custom(files) => files.clone(),
         Target::Go { out, .. } | Target::Python { out, .. } | Target::Sea { out, .. } => {
@@ -655,6 +723,15 @@ pub fn execute(
                 })?;
                 if !meta.is_file() || !crate::archive::plain(&meta) || contained(root, p)? != *p {
                     return Err("Geçersiz Go çıktısı.".into());
+                }
+            }
+            Target::Python { resources, .. } if !resources.is_empty() => {
+                let metadata = p.symlink_metadata().map_err(|_| "Python paketi eksik.")?;
+                if !metadata.is_file()
+                    || !crate::archive::plain(&metadata)
+                    || contained(root, p)? != *p
+                {
+                    return Err("Python paketi ayrı, doğrudan bir dosya olmalı.".into());
                 }
             }
             Target::Cargo { quick_dir: None } => {}
@@ -691,9 +768,11 @@ pub fn execute(
             !matches!(plan.target, Target::Custom(_) | Target::Android { .. }),
         )?;
     }
+    let mut python_runtime = None;
     if let Target::Python {
         app_dir: Some(app_dir),
         out,
+        resources,
     } = &plan.target
     {
         let real = contained(root, app_dir)?;
@@ -704,6 +783,7 @@ pub fn execute(
         let runtime = contained(&real, &real.join("_internal"))
             .map_err(|_| "Python paketinin _internal çalışma zamanı dizini eksik.".to_owned())?;
         if !runtime.is_dir()
+            || (!resources.is_empty() && runtime != real.join("_internal"))
             || fs::read_dir(&runtime)
                 .ok()
                 .and_then(|mut files| files.find_map(Result::ok))
@@ -713,6 +793,7 @@ pub fn execute(
                 "Python paketinin _internal çalışma zamanı dizini boş veya geçersiz.".into(),
             );
         }
+        python_runtime = Some(runtime);
         outputs = vec![real];
     }
     if let Target::Android {
@@ -735,11 +816,34 @@ pub fn execute(
         }
         outputs = copies;
     }
+    if let Target::Python { resources, out, .. } = &plan.target {
+        crate::profile::verify_python_resources(root, resources)?;
+        if let Some(snapshot) = python_resource_snapshot {
+            if python_runtime.is_none() {
+                let verifier = plan
+                    .steps
+                    .last()
+                    .ok_or("Python paketleme adımı yok.")?
+                    .resource_check(out, snapshot.verify_args());
+                invoke(root, &verifier, &plan.target, &mut e, cancel, r)?;
+                if !e.python_data_verified {
+                    return Err("python_data: tek dosyalık paket doğrulanamadı.".into());
+                }
+            }
+            snapshot.verify(root, python_runtime.as_deref(), cancel)?;
+        }
+    }
     if let Some(env) = &e.python_environment {
         if let Some(stamp) = folder_stamp {
             stamp.finish(root, env, cancel)?;
+        } else if let Some(expected) = python_resource_source {
+            if crate::python_stamp::fingerprint(root, env, cancel)? != expected {
+                return Err(
+                    "Python kaynakları paketleme sırasında değişti. Tekrar derleyin.".into(),
+                );
+            }
         } else {
-            workspace.finish_python(plan.mode, env, !e.python_dynamic_imports, cancel)?;
+            workspace.finish_python(plan.mode, env, allow_python_reuse, cancel)?;
         }
     }
     if !e.cargo_fresh.is_empty() {
@@ -752,6 +856,7 @@ pub fn execute(
         );
     }
     cancel.checkpoint()?;
+    resource_run.0 = None;
     r.timing(
         "verify",
         "Çıktılar doğrulandı",

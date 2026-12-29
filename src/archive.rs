@@ -35,7 +35,7 @@ fn root() -> PathBuf {
     }
 }
 
-fn checked_name(raw: &str) -> Result<(PathBuf, String), String> {
+pub(crate) fn checked_name(raw: &str) -> Result<(PathBuf, String), String> {
     if raw.starts_with('/') || raw.contains('\\') || raw.contains(':') || raw.contains('\0') {
         return Err("ZIP içinde güvenli olmayan bir dosya yolu var.".to_string());
     }
