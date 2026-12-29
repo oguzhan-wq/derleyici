@@ -2,6 +2,7 @@ mod archive;
 mod engine;
 mod profile;
 
+use profile::{Mode, Target};
 use serde_json::json;
 use std::{
     env,
@@ -52,16 +53,36 @@ impl Reporter {
         }
     }
 
-    fn finish(self, outputs: &[PathBuf], elapsed_ms: u128) {
-        let message = format!("Tamamlandı • {:.2} sn", elapsed_ms as f64 / 1000.);
+    fn finish(self, outputs: &[PathBuf], plan: &profile::Plan, elapsed_ms: u128) {
+        let artifact_type = if matches!(
+            &plan.target,
+            Target::Python {
+                app_dir: Some(_),
+                ..
+            }
+        ) {
+            "application-directory"
+        } else {
+            "files"
+        };
+        let message = format!(
+            "{} tamamlandı • {:.2} sn",
+            plan.mode.label(),
+            elapsed_ms as f64 / 1000.
+        );
         if self.json {
             println!(
                 "{}",
-                json!({"kind":"result","message":message,"outputs":outputs,"elapsed_ms":elapsed_ms})
+                json!({"kind":"result","message":message,"outputs":outputs,"mode":plan.mode.id(),"artifact_type":artifact_type,"elapsed_ms":elapsed_ms})
             );
         } else {
             for file in outputs {
-                println!("ÇIKTI: {}", file.display());
+                let kind = if artifact_type == "application-directory" {
+                    "UYGULAMA KLASÖRÜ"
+                } else {
+                    "ÇIKTI"
+                };
+                println!("{kind}: {}", file.display());
             }
             println!("{message}");
         }
@@ -136,7 +157,7 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
             return Ok(());
         }
         "--help" | "-h" => {
-            r.say("log","tezgah doctor [--json]\ntezgah plan --project <klasör|zip> [--profile auto|python|rust|node|cmake|android|custom] [--jobs 1..64] [--compiler-cache ccache] [--json]\ntezgah build --project <klasör|zip> --trusted [--profile ...] [--jobs 1..64] [--compiler-cache ccache] [--cancel-file <yol>] [--json]\n--compiler-cache ccache: CMake + Ninja/Makefiles için yerel derleyici önbelleği (önceden kurulu ccache gerekli).\n--jobs: Cargo, CMake ve Gradle için eşzamanlı iş sayısı. Varsayılan: kullanılabilir işlemcilerin yarısı (1–4).\nYalnızca güvendiğiniz projeleri derleyin. Derleme, kod çalıştırabilir ve araçlar bağımlılık indirebilir.");
+            r.say("log","tezgah doctor [--json]\ntezgah plan --project <klasör|zip> [--profile auto|python|rust|node|cmake|android|custom] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--json]\ntezgah build --project <klasör|zip> --trusted [--profile ...] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--cancel-file <yol>] [--json]\n--mode quick: Cargo dev, CMake Debug, PyInstaller 6+ klasör paketi, Android debug APK. Node ve özel komutlarda desteklenmez.\n--compiler-cache ccache: CMake + Ninja/Makefiles için yerel derleyici önbelleği (önceden kurulu ccache gerekli).\n--jobs: Cargo, CMake ve Gradle için eşzamanlı iş sayısı. Varsayılan: kullanılabilir işlemcilerin yarısı (1–4).\nYalnızca güvendiğiniz projeleri derleyin. Derleme, kod çalıştırabilir ve araçlar bağımlılık indirebilir.");
             return Ok(());
         }
         _ => return Err("Geçersiz komut. Yardım: tezgah --help".into()),
@@ -145,6 +166,7 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
     let mut cancel_path = None;
     let mut compiler_cache = false;
     let mut profile = "auto";
+    let mut mode = Mode::Standard;
     let mut trusted = false;
     let mut jobs = default_jobs(std::thread::available_parallelism().map_or(1, usize::from));
     let mut it = args.iter().skip(1);
@@ -153,6 +175,7 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
             "--profile" => profile = it.next().ok_or("Profil eksik.")?,
             "--project" => path = Some(Path::new(it.next().ok_or("Proje yolu eksik.")?)),
             "--trusted" => trusted = true,
+            "--mode" => mode = Mode::parse(it.next().ok_or("--mode için değer eksik.")?)?,
             "--compiler-cache" => {
                 if it.next().map(String::as_str) != Some("ccache") {
                     return Err("--compiler-cache için yalnızca ccache destekleniyor.".into());
@@ -198,12 +221,20 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
         );
     }
     cancel.checkpoint()?;
-    let plan = profile::make(&root, profile, jobs, compiler_cache)?;
+    let plan = profile::make(&root, profile, jobs, compiler_cache, mode)?;
     r.say("plan", format!("Kaynak: {}", root.display()));
     r.say("plan", format!("Profil: {}", plan.label));
+    r.say("plan", format!("Derleme türü: {}", plan.mode.label()));
+    match &plan.target {
+        Target::Python { app_dir:Some(_), .. } => r.say("plan","PyInstaller 6+ gerekir. Uygulama klasörün içinden çalışır; yalnızca EXE’yi değil, tüm klasörü taşıyın."),
+        Target::Android { quick_publish:Some(_), .. } => r.say("plan","Android hızlı deneme debug APK üretir. Standart da debug ise ek hız kazanımı beklenmez."),
+        _=>{}
+    }
     if matches!(
         plan.target,
-        profile::Target::Cargo | profile::Target::CMake { .. } | profile::Target::Android { .. }
+        profile::Target::Cargo { .. }
+            | profile::Target::CMake { .. }
+            | profile::Target::Android { .. }
     ) {
         r.say("plan", format!("Eşzamanlı iş sınırı: {jobs}"));
     }
@@ -230,7 +261,7 @@ fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
     if action == "build" {
         let outputs = engine::execute(&root, &plan, &cancel, r)?;
         cancel.checkpoint()?;
-        r.finish(&outputs, start.elapsed().as_millis());
+        r.finish(&outputs, &plan, start.elapsed().as_millis());
     } else {
         r.say("plan", "Plan hazır. Proje kodu çalıştırılmadı.");
     }

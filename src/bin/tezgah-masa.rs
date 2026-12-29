@@ -107,9 +107,47 @@ mod runner {
         Build,
         Doctor,
     }
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum Mode {
+        #[default]
+        Standard,
+        Quick,
+    }
+    impl Mode {
+        pub fn cli(self) -> &'static str {
+            match self {
+                Self::Standard => "standard",
+                Self::Quick => "quick",
+            }
+        }
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::Standard => "Standart",
+                Self::Quick => "Hızlı deneme",
+            }
+        }
+        pub fn supported(self, profile: &str) -> bool {
+            self == Self::Standard || !matches!(profile, "node" | "custom")
+        }
+    }
+    pub const MODES: [Mode; 2] = [Mode::Standard, Mode::Quick];
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum ArtifactKind {
+        Files,
+        ApplicationDirectory,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Artifacts {
+        pub mode: Mode,
+        pub kind: ArtifactKind,
+        pub paths: Vec<PathBuf>,
+    }
     #[derive(Debug, PartialEq, Eq)]
     pub enum Completion {
-        Finished(Vec<PathBuf>),
+        Finished(Option<Artifacts>),
         Canceled,
     }
     pub enum Event {
@@ -194,6 +232,7 @@ mod runner {
         path: &Path,
         profile: usize,
         workers: usize,
+        mode: Mode,
         trust: bool,
         cancel: Option<&CancelFile>,
     ) -> Result<Vec<OsString>, String> {
@@ -207,6 +246,9 @@ mod runner {
             return Err("Önce kaynak seçin.".into());
         }
         let (p, _) = *PROFILES.get(profile).ok_or("Geçersiz profil.")?;
+        if !mode.supported(p) {
+            return Err("Bu profil hızlı denemeyi desteklemiyor. Standart derlemeyi seçin.".into());
+        }
         let mut a: Vec<OsString> = vec![
             if job == Job::Build { "build" } else { "plan" }.into(),
             "--project".into(),
@@ -228,6 +270,8 @@ mod runner {
             a.push("--jobs".into());
             a.push(workers.to_string().into());
         }
+        a.push("--mode".into());
+        a.push(mode.cli().into());
         a.push("--json".into());
         Ok(a)
     }
@@ -238,11 +282,13 @@ mod runner {
         #[serde(default)]
         outputs: Vec<PathBuf>,
         elapsed_ms: Option<u64>,
+        mode: Option<Mode>,
+        artifact_type: Option<ArtifactKind>,
     }
 
     #[derive(Default)]
     struct Summary {
-        outputs: Option<Vec<PathBuf>>,
+        outputs: Option<Artifacts>,
         error: Option<String>,
         canceled: bool,
     }
@@ -263,7 +309,22 @@ mod runner {
                         );
                         return "Çıktı listesi doğrulanamadı.".into();
                     }
-                    self.outputs = Some(row.outputs);
+                    let (Some(mode), Some(kind)) = (row.mode, row.artifact_type) else {
+                        self.error = Some("Derleme türü doğrulanamadı. tezgah.exe ile masaüstü sürümü aynı olmalı.".into());
+                        return "Çıktı türü eksik.".into();
+                    };
+                    if kind == ArtifactKind::ApplicationDirectory
+                        && (mode != Mode::Quick || row.outputs.len() != 1)
+                    {
+                        self.error =
+                            Some("Bu derleme için çıktı biçimi beklenenle eşleşmedi.".into());
+                        return "Çıktı türü doğrulanamadı.".into();
+                    }
+                    self.outputs = Some(Artifacts {
+                        mode,
+                        kind,
+                        paths: row.outputs,
+                    });
                     if row.message.trim().is_empty() {
                         "Çıktı doğrulanıyor…".into()
                     } else {
@@ -304,11 +365,11 @@ mod runner {
             self,
             success: bool,
             code: Option<i32>,
-            build: bool,
+            build: Option<Mode>,
             status: impl std::fmt::Display,
         ) -> Result<Completion, String> {
             if self.canceled {
-                if build && code == Some(130) && !success {
+                if build.is_some() && code == Some(130) && !success {
                     return Ok(Completion::Canceled);
                 }
                 return Err("İptal durumu doğrulanamadı. Çıktı yayımlanmadı.".into());
@@ -319,12 +380,18 @@ mod runner {
             if !success {
                 return Err(format!("İşlem başarısız ({status}). Ayrıntılar yukarıda."));
             }
-            if build {
-                self.outputs.map(Completion::Finished).ok_or_else(|| {
-                    "Çıktı doğrulanamadı. tezgah.exe ile masaüstü sürümü aynı olmalı.".into()
-                })
+            if let Some(expected) = build {
+                let result = self
+                    .outputs
+                    .ok_or("Çıktı doğrulanamadı. tezgah.exe ile masaüstü sürümü aynı olmalı.")?;
+                if result.mode != expected {
+                    return Err(
+                        "İstenen derleme türü ile sonuç eşleşmedi. Çıktı gösterilmedi.".into(),
+                    );
+                }
+                Ok(Completion::Finished(Some(result)))
             } else {
-                Ok(Completion::Finished(Vec::new()))
+                Ok(Completion::Finished(None))
             }
         }
     }
@@ -386,7 +453,13 @@ mod runner {
         args: Vec<OsString>,
         tx: SyncSender<Event>,
     ) -> Result<Completion, String> {
-        let build = args.first().is_some_and(|a| a == "build");
+        let build = args.first().is_some_and(|a| a == "build").then(|| {
+            if args.windows(2).any(|a| a[0] == "--mode" && a[1] == "quick") {
+                Mode::Quick
+            } else {
+                Mode::Standard
+            }
+        });
         let mut cmd = Command::new(&exe);
         cmd.args(args)
             .stdout(Stdio::piped())
@@ -437,7 +510,7 @@ mod runner {
             let dir = std::env::temp_dir();
             let paths = vec![dir.join("ödev & not.exe"), dir.join("İkinci.apk")];
             let record =
-                json!({"kind":"result", "message":"Hazır", "outputs":paths, "elapsed_ms":28})
+                json!({"kind":"result", "message":"Hazır", "outputs":paths, "elapsed_ms":28, "mode":"standard", "artifact_type":"files"})
                     .to_string();
             (record, paths)
         }
@@ -447,22 +520,29 @@ mod runner {
             let (record, paths) = example();
             let (ok, lines) = parse(&record, true);
             assert_eq!(
-                ok.finish(true, Some(0), true, 0).unwrap(),
-                Completion::Finished(paths)
+                ok.finish(true, Some(0), Some(Mode::Standard), 0).unwrap(),
+                Completion::Finished(Some(Artifacts {
+                    mode: Mode::Standard,
+                    kind: ArtifactKind::Files,
+                    paths
+                }))
             );
             assert_eq!(lines, vec!["Hazır"]);
             assert!(parse(&record, true)
                 .0
-                .finish(false, Some(1), true, 1)
+                .finish(false, Some(1), Some(Mode::Standard), 1)
                 .is_err());
-            assert!(parse("", true).0.finish(true, Some(0), true, 0).is_err());
+            assert!(parse("", true)
+                .0
+                .finish(true, Some(0), Some(Mode::Standard), 0)
+                .is_err());
             assert_eq!(
-                parse("", true).0.finish(true, Some(0), false, 0).unwrap(),
-                Completion::Finished(vec![])
+                parse("", true).0.finish(true, Some(0), None, 0).unwrap(),
+                Completion::Finished(None)
             );
             assert!(parse(&format!("{record}\n{record}\n"), true)
                 .0
-                .finish(true, Some(0), true, 0)
+                .finish(true, Some(0), Some(Mode::Standard), 0)
                 .is_err());
         }
 
@@ -473,7 +553,9 @@ mod runner {
             for (line, structured) in [(&record, false), (&fake, true)] {
                 let (summary, lines) = parse(line, structured);
                 assert_eq!(lines, vec![record.clone()]);
-                assert!(summary.finish(true, Some(0), true, 0).is_err());
+                assert!(summary
+                    .finish(true, Some(0), Some(Mode::Standard), 0)
+                    .is_err());
             }
         }
 
@@ -487,13 +569,16 @@ mod runner {
                 "a\nb",
             ] {
                 let row = json!({"kind":"result","message":"tamam","outputs":[p]}).to_string();
-                assert!(parse(&row, true).0.finish(true, Some(0), true, 0).is_err());
+                assert!(parse(&row, true)
+                    .0
+                    .finish(true, Some(0), Some(Mode::Standard), 0)
+                    .is_err());
             }
             let row = json!({"kind":"error","message":"Birden fazla proje bulundu"}).to_string();
             let (error, logs) = parse(&row, true);
             assert_eq!(logs, vec!["Birden fazla proje bulundu"]);
             assert!(error
-                .finish(false, Some(1), true, 1)
+                .finish(false, Some(1), Some(Mode::Standard), 1)
                 .unwrap_err()
                 .contains("Ctrl+P"));
         }
@@ -507,10 +592,66 @@ mod runner {
                 "ğ".repeat(MAX_UPDATE)
             );
             let (summary, lines) = parse(&row, true);
-            assert!(summary.finish(true, Some(0), true, 0).is_err());
+            assert!(summary
+                .finish(true, Some(0), Some(Mode::Standard), 0)
+                .is_err());
             assert_eq!(lines.len(), 2);
             assert!(lines[0].contains("atlandı"));
             assert!(lines[1].len() < MAX_UPDATE + 64);
+        }
+
+        #[test]
+        fn quick_result_mode_is_verified_and_directory_retained_as_directory() {
+            let root = std::env::temp_dir().join("Tezgâh Deneme");
+            let data = json!({
+                "kind": "result", "message": "Hızlı deneme", "mode": "quick",
+                "artifact_type": "application-directory", "outputs": [root]
+            })
+            .to_string();
+            let expected = Artifacts {
+                mode: Mode::Quick,
+                kind: ArtifactKind::ApplicationDirectory,
+                paths: vec![root],
+            };
+            assert_eq!(
+                parse(&data, true)
+                    .0
+                    .finish(true, Some(0), Some(Mode::Quick), 0),
+                Ok(Completion::Finished(Some(expected))),
+            );
+            assert!(parse(&data, true)
+                .0
+                .finish(true, Some(0), Some(Mode::Standard), 0)
+                .unwrap_err()
+                .contains("eşleşmedi"));
+            let (standard, _) = example();
+            assert!(parse(&standard, true)
+                .0
+                .finish(true, Some(0), Some(Mode::Quick), 0)
+                .is_err());
+        }
+
+        #[test]
+        fn unknown_mode_missing_artifact_or_multiple_directories_are_not_revealable() {
+            let root = std::env::temp_dir().join("Tezgâh Deneme");
+            let valid = json!({
+                "kind": "result", "message": "Hızlı deneme", "mode": "quick",
+                "artifact_type": "application-directory", "outputs": [root]
+            });
+            for (field, val) in [
+                ("mode", json!("other")),
+                ("mode", json!(null)),
+                ("mode", json!("standard")),
+                ("artifact_type", json!(null)),
+                ("outputs", json!([root, root.join("diğer")])),
+            ] {
+                let mut bad = valid.clone();
+                bad[field] = val;
+                assert!(parse(&bad.to_string(), true)
+                    .0
+                    .finish(true, Some(0), Some(Mode::Quick), 0)
+                    .is_err());
+            }
         }
 
         #[test]
@@ -521,23 +662,26 @@ mod runner {
             let (summary, lines) = parse(&data, true);
             assert!(summary.outputs.is_none());
             assert_eq!(
-                summary.finish(false, Some(130), true, 130),
+                summary.finish(false, Some(130), Some(Mode::Standard), 130),
                 Ok(Completion::Canceled)
             );
             assert!(lines[1].contains("Derleme durduruldu"));
             assert!(lines.iter().all(|line| !line.contains(".exe")));
-            assert!(parse(&end, true).0.finish(true, Some(0), true, 0).is_err());
             assert!(parse(&end, true)
                 .0
-                .finish(false, Some(130), false, 130)
+                .finish(true, Some(0), Some(Mode::Standard), 0)
+                .is_err());
+            assert!(parse(&end, true)
+                .0
+                .finish(false, Some(130), None, 130)
                 .is_err());
             assert!(parse("", true)
                 .0
-                .finish(false, Some(130), true, 130)
+                .finish(false, Some(130), Some(Mode::Standard), 130)
                 .is_err());
             assert!(parse(&end, false)
                 .0
-                .finish(false, Some(130), true, 130)
+                .finish(false, Some(130), Some(Mode::Standard), 130)
                 .is_err());
         }
 
@@ -552,7 +696,9 @@ mod runner {
             assert_eq!(lines[0], "Süre  |  Girdi denetimi: 73 ms");
             assert_eq!(lines[1], "Süre  |  Paketleme: 1,45 sn");
             assert_eq!(lines[2], short.to_string());
-            assert!(result.finish(true, Some(0), true, 0).is_err());
+            assert!(result
+                .finish(true, Some(0), Some(Mode::Standard), 0)
+                .is_err());
         }
 
         #[test]
@@ -579,16 +725,21 @@ mod runner {
         fn only_a_confirmed_build_receives_its_token_argument() {
             let cancel = CancelFile::reserve().unwrap();
             let path = Path::new(r"C:\Benim Projem");
-            let args = arguments(Job::Build, path, 0, 0, true, Some(&cancel)).unwrap();
+            let args =
+                arguments(Job::Build, path, 0, 0, Mode::Standard, true, Some(&cancel)).unwrap();
             let i = args.iter().position(|a| a == "--cancel-file").unwrap();
             assert_eq!(args[i + 1], cancel.path.as_os_str());
             assert!(!cancel.path.exists());
-            assert!(arguments(Job::Build, path, 0, 0, false, Some(&cancel)).is_err());
+            assert!(
+                arguments(Job::Build, path, 0, 0, Mode::Standard, false, Some(&cancel)).is_err()
+            );
             for job in [Job::Plan, Job::Doctor] {
-                assert!(!arguments(job, path, 0, 0, false, Some(&cancel))
-                    .unwrap()
-                    .iter()
-                    .any(|a| a == "--cancel-file"));
+                assert!(
+                    !arguments(job, path, 0, 0, Mode::Standard, false, Some(&cancel))
+                        .unwrap()
+                        .iter()
+                        .any(|a| a == "--cancel-file")
+                );
             }
         }
 
@@ -847,6 +998,9 @@ mod gui {
     const JOBS_LABEL: i32 = 115;
     const JOBS: i32 = 116;
     const STOP: i32 = 117;
+    const MODE_LABEL: i32 = 118;
+    const MODE: i32 = 119;
+    const MODE_HINT: i32 = 120;
     const INK: u32 = 0x292821;
     const MUTED: u32 = 0x696960;
     const TEAL: u32 = 0x655007;
@@ -856,13 +1010,14 @@ mod gui {
     const COPPER: u32 = 0x286ecb;
     const INVERSE: u32 = 0xeef6ee;
     const DARK: u32 = 0x282620;
-    const BUTTONS: [i32; 9] = [
-        PATH, PASTE, DIR, ARCHIVE, PROFILE, JOBS, PLAN, BUILD, DOCTOR,
+    const BUTTONS: [i32; 10] = [
+        PATH, PASTE, DIR, ARCHIVE, PROFILE, JOBS, MODE, PLAN, BUILD, DOCTOR,
     ];
     struct Running {
         channel: Receiver<Event>,
         start: Instant,
         job: Job,
+        mode: Mode,
         label: &'static str,
         seconds: u64,
         cancel: Option<CancelFile>,
@@ -878,7 +1033,7 @@ mod gui {
     static BRUSH:Cell<[H;3]>=const{Cell::new([0;3])};
     static TASK:RefCell<Option<Running>>=const{RefCell::new(None)};
     static BUSY:Cell<bool>=const{Cell::new(false)};
-    static OUTPUTS:RefCell<Vec<PathBuf>>=const{RefCell::new(Vec::new())};
+    static OUTPUTS:RefCell<Option<Artifacts>>=const{RefCell::new(None)};
     static FAILURE:Cell<bool>=const{Cell::new(false)};
     }
     fn wide(s: &str) -> Vec<u16> {
@@ -953,28 +1108,64 @@ mod gui {
         FAILURE.with(|x| x.set(bad));
         set(GetDlgItem(h, STATUS_LABEL), &msg);
     }
+    unsafe fn selected_index(h: H, id: i32) -> usize {
+        SendMessageW(GetDlgItem(h, id), 0x147, 0, 0) as usize
+    }
+
+    unsafe fn chosen(h: H) -> (Mode, &'static str) {
+        let mode = MODES
+            .get(selected_index(h, MODE))
+            .copied()
+            .unwrap_or_default();
+        let profile = PROFILES
+            .get(selected_index(h, PROFILE))
+            .map_or("auto", |p| p.0);
+        (mode, profile)
+    }
     unsafe fn update_actions(h: H) {
-        let ready = !busy() && !get(GetDlgItem(h, PATH)).trim().is_empty();
+        let (mode, profile) = chosen(h);
+        let ready =
+            !busy() && mode.supported(profile) && !get(GetDlgItem(h, PATH)).trim().is_empty();
         for id in [PLAN, BUILD] {
             EnableWindow(GetDlgItem(h, id), ready as i32);
         }
+        let hint = match (mode, profile) {
+            (Mode::Standard, _) => "Normal paketleme. Sonuç, seçili profile göre hazırlanır.",
+            (Mode::Quick, "node" | "custom") => "Bu profilde hızlı deneme yok. Standartı seçin.",
+            (Mode::Quick, "rust" | "cmake") => "Debug derlemesi. Dağıtım için Standartı seçin.",
+            (Mode::Quick, "android") => "Debug APK; standart debug ise ek hız beklemeyin.",
+            (Mode::Quick, "python") => "Deneme için uygulama klasörü; tek EXE değil.",
+            (Mode::Quick, _) => "Debug veya uygulama klasörü. Dağıtım için değil.",
+        };
+        set(GetDlgItem(h, MODE_HINT), hint);
         let stop = TASK.with(|t| {
             t.borrow()
                 .as_ref()
                 .is_some_and(|j| j.cancel.is_some() && !j.pending())
         });
         EnableWindow(GetDlgItem(h, STOP), stop as i32);
-        let count = OUTPUTS.with(|paths| paths.borrow().len());
+        let (show, label) = OUTPUTS.with(|slot| match slot.borrow().as_ref() {
+            Some(out) if out.paths.len() > 1 => {
+                let prefix = if out.mode == Mode::Quick {
+                    "Deneme"
+                } else {
+                    "Çıktılar"
+                };
+                (true, format!("{prefix} ({})…", out.paths.len()))
+            }
+            Some(out) if out.kind == ArtifactKind::ApplicationDirectory => {
+                (true, "Deneme klasörü".into())
+            }
+            Some(out) if out.mode == Mode::Quick => (true, "Denemeyi göster".into()),
+            Some(_) => (true, "Çıktıyı göster".into()),
+            None => (false, "Çıktıyı göster".into()),
+        });
         let button = GetDlgItem(h, REVEAL);
-        EnableWindow(button, (!busy() && count > 0) as i32);
-        if count > 1 {
-            set(button, &format!("Çıktılar ({count})…"));
-        } else {
-            set(button, "Çıktıyı göster");
-        }
+        EnableWindow(button, (!busy() && show) as i32);
+        set(button, &label);
     }
     unsafe fn clear_outputs(h: H) {
-        OUTPUTS.with(|paths| paths.borrow_mut().clear());
+        OUTPUTS.with(|slot| *slot.borrow_mut() = None);
         update_actions(h);
     }
     unsafe fn log(h: H, msg: &str) {
@@ -1006,7 +1197,11 @@ mod gui {
         SendMessageW(e, 0xb1, path.encode_utf16().count(), -1);
         SendMessageW(e, 0xb7, 0, 0);
         status(h, "Kaynak seçildi".into(), false);
-        SetFocus(GetDlgItem(h, PLAN));
+        let (mode, profile) = chosen(h);
+        SetFocus(GetDlgItem(
+            h,
+            if mode.supported(profile) { PLAN } else { MODE },
+        ));
     }
 
     // CF_HDROP from the clipboard is borrowed. Only WM_DROPFILES transfers
@@ -1075,8 +1270,14 @@ mod gui {
     // Ask Explorer to select a filesystem item by PIDL. Never run the built
     // file, pass its name as a command, or trust a path extracted from a log.
     unsafe fn reveal(h: H) {
-        let items = OUTPUTS.with(|files| files.borrow().clone());
-        if busy() || items.is_empty() {
+        if busy() {
+            return;
+        }
+        let Some(output) = OUTPUTS.with(|slot| slot.borrow().clone()) else {
+            return;
+        };
+        let items = output.paths;
+        if items.is_empty() {
             return;
         }
         let path = if items.len() == 1 {
@@ -1100,7 +1301,10 @@ mod gui {
             }
             &items[choice as usize - 1]
         };
-        if !path.is_file() {
+        if !(match output.kind {
+            ArtifactKind::Files => path.is_file(),
+            ArtifactKind::ApplicationDirectory => path.is_dir(),
+        }) {
             popup(
                 h,
                 &format!("Çıktı taşınmış veya silinmiş:\n{}", path.display()),
@@ -1205,8 +1409,17 @@ mod gui {
                 }
             }
         };
-        let profile = SendMessageW(GetDlgItem(h, PROFILE), 0x147, 0, 0) as usize;
-        let jobs = SendMessageW(GetDlgItem(h, JOBS), 0x147, 0, 0) as usize;
+        let profile = selected_index(h, PROFILE);
+        let jobs = selected_index(h, JOBS);
+        let (mode, profile_key) = chosen(h);
+        if job != Job::Doctor && !mode.supported(profile_key) {
+            popup(
+                h,
+                "Bu profil hızlı denemeyi desteklemiyor. Standart derlemeyi seçin.",
+            );
+            SetFocus(GetDlgItem(h, MODE));
+            return;
+        }
         let trusted = if job == Job::Build {
             let Some((_, label)) = PROFILES.get(profile) else {
                 popup(h, "Önce hedef profilini seçin.");
@@ -1216,7 +1429,13 @@ mod gui {
                 popup(h, "Önce paralel iş sayısını seçin.");
                 return;
             };
-            let q = format!("Proje betikleri Windows hesabınızla kod çalıştırabilir ve internetten bağımlılık indirebilir.\n\nKaynak: {}\nProfil: {label}\nParalel iş: {workers}\n\nBu kaynağa güveniyor ve derlemeyi başlatmak istiyor musunuz?",selected.display());
+            let build_label = mode.label();
+            let note = if mode == Mode::Quick {
+                " (dağıtım için değil)"
+            } else {
+                ""
+            };
+            let q = format!("Proje betikleri Windows hesabınızla kod çalıştırabilir ve internetten bağımlılık indirebilir.\n\nKaynak: {}\nProfil: {label}\nDerleme türü: {build_label}{note}\nParalel iş: {workers}\n\nBu kaynağa güveniyor ve derlemeyi başlatmak istiyor musunuz?",selected.display());
             if MessageBoxW(
                 h,
                 wide(&q).as_ptr(),
@@ -1241,7 +1460,15 @@ mod gui {
         } else {
             None
         };
-        let args = match arguments(job, &selected, profile, jobs, trusted, cancel.as_ref()) {
+        let args = match arguments(
+            job,
+            &selected,
+            profile,
+            jobs,
+            mode,
+            trusted,
+            cancel.as_ref(),
+        ) {
             Ok(v) => v,
             Err(e) => {
                 popup(h, &e);
@@ -1260,10 +1487,12 @@ mod gui {
             return;
         }
         let (tx, rx) = mpsc::sync_channel(128);
-        let name = match job {
-            Job::Build => "Derleniyor",
-            Job::Plan => "Proje inceleniyor",
-            Job::Doctor => "Araçlar denetleniyor",
+        let name = match (job, mode) {
+            (Job::Build, Mode::Quick) => "Deneme derleniyor",
+            (Job::Build, _) => "Derleniyor",
+            (Job::Plan, Mode::Quick) => "Deneme planı hazırlanıyor",
+            (Job::Plan, _) => "Proje inceleniyor",
+            (Job::Doctor, _) => "Araçlar denetleniyor",
         };
         if SetTimer(h, 1, 80, 0) == 0 {
             popup(h, "İşlem zamanlayıcısı başlatılamadı.");
@@ -1275,6 +1504,7 @@ mod gui {
                 channel: rx,
                 start: Instant::now(),
                 job,
+                mode,
                 label: name,
                 seconds: 0,
                 cancel,
@@ -1365,6 +1595,7 @@ mod gui {
                         result,
                         job.start.elapsed().as_secs_f32(),
                         job.job,
+                        job.mode,
                         job.pending(),
                     ));
                     break;
@@ -1377,7 +1608,7 @@ mod gui {
         if let Some(msg) = elapsed {
             status(h, msg, false)
         }
-        if let Some((res, sec, job, pending)) = done {
+        if let Some((res, sec, job, mode, pending)) = done {
             KillTimer(h, 1);
             TASK.with(|v| *v.borrow_mut() = None);
             BUSY.with(|v| v.set(false));
@@ -1385,20 +1616,39 @@ mod gui {
                 EnableWindow(GetDlgItem(h, id), 1);
             }
             let (name, bad, focus) = match res {
-                Ok(Completion::Finished(files)) => {
+                Ok(Completion::Finished(Some(out))) => {
                     if pending {
                         log(h, "\r\nDerleme durdurma isteğinden önce tamamlandı.\r\n");
                     }
-                    for file in &files {
-                        log(h, &format!("Çıktı: {}\r\n", file.display()));
+                    let kind = if out.kind == ArtifactKind::ApplicationDirectory {
+                        "Uygulama klasörü"
+                    } else {
+                        "Çıktı"
+                    };
+                    for item in &out.paths {
+                        log(h, &format!("{kind}: {}\r\n", item.display()));
                     }
-                    OUTPUTS.with(|paths| *paths.borrow_mut() = files);
-                    match job {
-                        Job::Build => ("Derleme tamamlandı", false, REVEAL),
-                        Job::Plan => ("Plan hazır", false, BUILD),
-                        Job::Doctor => ("Denetim tamamlandı", false, DOCTOR),
-                    }
+                    let quick = out.mode == Mode::Quick;
+                    let title = if quick {
+                        let note = if out.kind == ArtifactKind::ApplicationDirectory {
+                            "Deneme klasörünü bütün olarak tutun. Tek EXE üretilmedi. Dağıtım için Standartı seçin."
+                        } else {
+                            "Bu çıktı deneme içindir, dağıtım için Standart derlemeyi seçin."
+                        };
+                        log(h, &format!("\r\nHIZLI DENEME  |  {note}\r\n"));
+                        "Hızlı deneme hazır"
+                    } else {
+                        "Derleme tamamlandı"
+                    };
+                    OUTPUTS.with(|slot| *slot.borrow_mut() = Some(out));
+                    (title, false, REVEAL)
                 }
+                Ok(Completion::Finished(None)) => match job {
+                    Job::Plan if mode == Mode::Quick => ("Deneme planı hazır", false, BUILD),
+                    Job::Plan => ("Plan hazır", false, BUILD),
+                    Job::Doctor => ("Denetim tamamlandı", false, DOCTOR),
+                    Job::Build => ("Çıktı doğrulanmadı", true, PLAN),
+                },
                 Ok(Completion::Canceled) => {
                     clear_outputs(h);
                     log(h, "\r\nBu çalıştırma için yeni çıktı yayımlanmadı.\r\n");
@@ -1498,16 +1748,20 @@ mod gui {
         place(PASTE, w - dp(352), 132, dp(86), dp(35));
         place(DIR, w - dp(259), 132, dp(95), dp(35));
         place(ARCHIVE, w - dp(157), 132, dp(109), dp(35));
-        let profile_width = (w - dp(489)).min(dp(334));
-        place(PROFILE_LABEL, dp(29), 189, profile_width, dp(23));
-        place(PROFILE, dp(29), 216, profile_width, dp(245));
-        place(JOBS_LABEL, dp(42) + profile_width, 189, dp(140), dp(23));
-        place(JOBS, dp(42) + profile_width, 216, dp(140), dp(145));
-        place(PLAN, w - dp(286), 211, dp(109), dp(39));
-        place(BUILD, w - dp(165), 211, dp(137), dp(39));
-        place(LOG_LABEL, dp(28), 259, dp(160), dp(30));
-        place(STATUS_LABEL, dp(190), 259, w - dp(218), dp(30));
-        place(LOG, dp(43), 304, w - dp(86), b - dp(372));
+        let profile_width = (w - dp(439)).clamp(dp(184), dp(334));
+        let modes_x = dp(203) + profile_width;
+        place(PROFILE_LABEL, dp(29), 190, profile_width, dp(22));
+        place(PROFILE, dp(29), 218, profile_width, dp(245));
+        place(JOBS_LABEL, dp(45) + profile_width, 190, dp(142), dp(22));
+        place(JOBS, dp(45) + profile_width, 218, dp(142), dp(145));
+        place(MODE_LABEL, modes_x, 190, dp(174), dp(22));
+        place(MODE, modes_x, 218, dp(174), dp(125));
+        place(MODE_HINT, dp(29), 255, w - dp(335), dp(42));
+        place(PLAN, w - dp(286), 257, dp(109), dp(39));
+        place(BUILD, w - dp(165), 257, dp(137), dp(39));
+        place(LOG_LABEL, dp(28), 305, dp(160), dp(30));
+        place(STATUS_LABEL, dp(190), 305, w - dp(218), dp(30));
+        place(LOG, dp(43), 350, w - dp(86), b - dp(418));
         let footer = (b * 96 / SCALE.with(|x| x.get())) - 46;
         place(STOP, w - dp(294), footer, dp(94), dp(36));
         place(REVEAL, w - dp(190), footer, dp(162), dp(36));
@@ -1552,7 +1806,7 @@ mod gui {
         border(dc, rect(dp(48), dp(132), w - dp(415), dp(35)), HAIR);
         box_fill(
             dc,
-            rect(dp(28), dp(292), w - dp(56), (b - dp(348)).max(1)),
+            rect(dp(28), dp(338), w - dp(56), (b - dp(394)).max(1)),
             DARK,
         );
         text(
@@ -1596,6 +1850,14 @@ mod gui {
                 }
                 SendMessageW(jobs, 0x151, usize::MAX, dp(26) as H);
                 SendMessageW(jobs, 0x14e, 0, 0);
+                label(h, MODE_LABEL, "DERLEME T&ÜRÜ", 0, 4);
+                let mode = control(h, "COMBOBOX", MODE, "", 0x203, 0);
+                for value in MODES {
+                    SendMessageW(mode, 0x143, 0, wide(value.label()).as_ptr() as H);
+                }
+                SendMessageW(mode, 0x151, usize::MAX, dp(26) as H);
+                SendMessageW(mode, 0x14e, 0, 0);
+                label(h, MODE_HINT, "", 0x4000, 4);
                 control(h, "BUTTON", PLAN, "&Planı gör", 0xb, 1);
                 control(h, "BUTTON", BUILD, "&Derle", 0xb, 1);
                 control(h, "BUTTON", DOCTOR, "&Araçları denetle", 0xb, 1);
@@ -1607,7 +1869,7 @@ mod gui {
                 control(h, "BUTTON", STOP, "D&urdur", 0xb, 1);
                 control(h, "BUTTON", REVEAL, "Çıktıyı göster", 0xb, 1);
                 SendMessageW(out, 0xc5, 400000, 0);
-                if (PATH..=STOP).any(|id| GetDlgItem(h, id) == 0) {
+                if (PATH..=MODE_HINT).any(|id| GetDlgItem(h, id) == 0) {
                     return -1;
                 }
                 update_actions(h);
@@ -1625,7 +1887,7 @@ mod gui {
                 // MINMAXINFO's fourth POINT
                 let a = l as *mut i32;
                 *a.add(6) = dp(676);
-                *a.add(7) = dp(510);
+                *a.add(7) = dp(542);
                 0
             }
             0x14 => 1,
@@ -1656,6 +1918,8 @@ mod gui {
                 } else if l == GetDlgItem(h, LOG_LABEL)
                     || l == GetDlgItem(h, PROFILE_LABEL)
                     || l == GetDlgItem(h, JOBS_LABEL)
+                    || l == GetDlgItem(h, MODE_LABEL)
+                    || l == GetDlgItem(h, MODE_HINT)
                 {
                     (0, PAPER, MUTED)
                 } else {
@@ -1686,12 +1950,12 @@ mod gui {
                     }
                 } else if !busy()
                     && (id == PATH && (w >> 16) == 0x300
-                        || matches!(id, PROFILE | JOBS) && (w >> 16) == 1)
+                        || matches!(id, PROFILE | JOBS | MODE) && (w >> 16) == 1)
                 {
                     clear_outputs(h);
                     set(
                         GetDlgItem(h, LOG),
-                        "Planı görmek için Ctrl+P, derlemeyi başlatmak için F5.\r\nParalel iş sayısı Cargo, CMake ve Gradle için geçerlidir.\r\nYalnızca güvendiğiniz kaynakları onaylayın.",
+                        "Planı görmek için Ctrl+P, derlemeyi başlatmak için F5.\r\nHızlı deneme: Rust/CMake debug, Python uygulama klasörü, Android debug APK.\r\nYalnızca güvendiğiniz kaynakları onaylayın.",
                     );
                     status(h, "Hazır".into(), false);
                 }
@@ -1736,6 +2000,7 @@ mod gui {
         let path = GetDlgItem(h, PATH);
         let combo = GetDlgItem(h, PROFILE);
         let jobs = GetDlgItem(h, JOBS);
+        let mode = GetDlgItem(h, MODE);
         if ctrl && msg.w == 0x41 && (focus == path || focus == GetDlgItem(h, LOG)) {
             SendMessageW(focus, 0xb1, 0, -1);
             return true;
@@ -1752,6 +2017,7 @@ mod gui {
         if (msg.l & (1 << 30)) != 0
             || SendMessageW(combo, 0x157, 0, 0) != 0
             || SendMessageW(jobs, 0x157, 0, 0) != 0
+            || SendMessageW(mode, 0x157, 0, 0) != 0
         {
             return false;
         }
@@ -1766,7 +2032,7 @@ mod gui {
             (true, 0x50) => begin(h, Job::Plan),
             (true, 0x45) => reveal(h),
             (false, 0x74) => begin(h, Job::Build),
-            (false, 0x0d) if focus == path || focus == combo || focus == jobs => {
+            (false, 0x0d) if focus == path || focus == combo || focus == jobs || focus == mode => {
                 begin(h, Job::Plan)
             }
             (false, 0x0d) => {
@@ -1851,7 +2117,7 @@ mod gui {
             return;
         }
         let style = 0x02cf0000;
-        let mut bounds = rect(0, 0, dp(868), dp(614));
+        let mut bounds = rect(0, 0, dp(868), dp(645));
         AdjustWindowRect(&mut bounds, style, 0);
         let mut work = Rect::default();
         if SystemParametersInfoW(48, 0, &mut work, 0) == 0 {
@@ -1905,42 +2171,77 @@ mod tests {
     #[test]
     fn trust_only_for_confirmed_build() {
         let dir = Path::new("D:\\Mavi Proje\\Ödev & iş.zip");
-        assert!(arguments(Job::Build, dir, 0, 0, false, None).is_err());
-        assert!(arguments(Job::Plan, dir, 100, 0, false, None).is_err());
+        assert!(arguments(Job::Build, dir, 0, 0, Mode::Standard, false, None).is_err());
+        assert!(arguments(Job::Plan, dir, 100, 0, Mode::Standard, false, None).is_err());
         for p in 0..PROFILES.len() {
-            let a = arguments(Job::Build, dir, p, 0, true, None).unwrap();
+            let a = arguments(Job::Build, dir, p, 0, Mode::Standard, true, None).unwrap();
             assert_eq!(a[2], dir.as_os_str());
             assert_eq!(a[4], PROFILES[p].0);
-            assert_eq!(a[6], "--json");
+            assert_eq!(&a[6..], ["--mode", "standard", "--json"]);
             assert_eq!(a[5], "--trusted");
-            assert!(!arguments(Job::Plan, dir, p, 0, false, None)
-                .unwrap()
-                .iter()
-                .any(|s| s == "--trusted"));
+            assert!(
+                !arguments(Job::Plan, dir, p, 0, Mode::Standard, false, None)
+                    .unwrap()
+                    .iter()
+                    .any(|s| s == "--trusted")
+            );
         }
         assert_eq!(
-            arguments(Job::Doctor, Path::new(""), 0, 0, false, None)
-                .unwrap()
-                .len(),
+            arguments(
+                Job::Doctor,
+                Path::new(""),
+                0,
+                0,
+                Mode::Standard,
+                false,
+                None
+            )
+            .unwrap()
+            .len(),
             2
         );
     }
     #[test]
+    fn build_modes_remain_explicit_and_unsupported_profiles_never_silently_fall_back() {
+        let project = Path::new(r"C:\Benim Projem");
+        assert_eq!(MODES[0], Mode::Standard);
+        assert_eq!(MODES[1].label(), "Hızlı deneme");
+        for (profile, (key, _)) in PROFILES.iter().enumerate() {
+            for mode in MODES {
+                for job in [Job::Plan, Job::Build] {
+                    let result = arguments(job, project, profile, 0, mode, true, None);
+                    if mode == Mode::Quick && matches!(*key, "node" | "custom") {
+                        assert!(result.is_err());
+                    } else {
+                        let args = result.unwrap();
+                        let i = args.iter().position(|x| x == "--mode").unwrap();
+                        assert_eq!(args[i + 1], mode.cli());
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            arguments(Job::Doctor, project, 0, 0, Mode::Quick, false, None).unwrap(),
+            ["doctor", "--json"]
+        );
+    }
+
+    #[test]
     fn parallelism_is_explicit_and_never_added_to_doctor() {
         let dir = Path::new("D:\\Proje");
         for job in [Job::Plan, Job::Build] {
-            assert!(!arguments(job, dir, 0, 0, true, None)
+            assert!(!arguments(job, dir, 0, 0, Mode::Standard, true, None)
                 .unwrap()
                 .iter()
                 .any(|arg| arg == "--jobs"));
-            assert!(arguments(job, dir, 0, WORKERS.len(), true, None).is_err());
+            assert!(arguments(job, dir, 0, WORKERS.len(), Mode::Standard, true, None).is_err());
             for workers in [1, 2] {
-                let a = arguments(job, dir, 0, workers, true, None).unwrap();
+                let a = arguments(job, dir, 0, workers, Mode::Standard, true, None).unwrap();
                 let i = a.iter().position(|arg| arg == "--jobs").unwrap();
                 assert_eq!(a[i + 1].to_str().unwrap(), workers.to_string());
             }
         }
-        let args = arguments(Job::Doctor, dir, 0, 2, true, None).unwrap();
+        let args = arguments(Job::Doctor, dir, 0, 2, Mode::Standard, true, None).unwrap();
         assert_eq!(args, ["doctor", "--json"]);
     }
     #[test]

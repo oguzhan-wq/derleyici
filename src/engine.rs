@@ -128,7 +128,7 @@ fn step_stage(step: &Step, target: &Target) -> &'static str {
             "CMake yapılandırma"
         }
         Target::CMake { .. } => "CMake derleme",
-        Target::Cargo => "Cargo derleme",
+        Target::Cargo { .. } => "Cargo derleme",
         Target::Python { .. } if step.args.iter().any(|s| s == "-I") => "Python sözdizimi",
         Target::Python { .. } => "Python paketleme",
         Target::Sea { .. } if step.args.first().is_some_and(|s| s == "--check") => "Node sözdizimi",
@@ -261,7 +261,7 @@ fn invoke_inner(
                 Err(_) => break,
             }
         };
-        if is_out && matches!(target, Target::Cargo) {
+        if is_out && matches!(target, Target::Cargo { .. }) {
             if let Ok(v) = serde_json::from_str::<Value>(&line) {
                 if v["reason"] == "compiler-artifact"
                     && v["target"]["kind"]
@@ -343,6 +343,9 @@ fn invoke_inner(
             Target::CMake {..} => "C/C++ hedefi derlenemedi. Önceki çıktı kullanılmadı.",
             Target::Python { .. } if step.args.iter().any(|arg|arg=="-I") => {
                 "Python giriş dosyası denetlenemedi. Yukarıdaki dosya ve satır bilgisini veya Python kurulumunu kontrol edin."
+            }
+            Target::Python { app_dir: Some(_), .. } => {
+                "Hızlı Python paketlemesi için seçilen ortamda PyInstaller 6+ ve proje bağımlılıkları gerekli."
             }
             Target::Python { .. } => {
                 "Seçilen Python ortamında PyInstaller ve proje bağımlılıklarını kontrol edin."
@@ -468,6 +471,17 @@ fn build_lock(root: &Path) -> AppResult<File> {
     Ok(f)
 }
 
+// Run outputs are published only into a new directory below the checked cache.
+fn make_job_dir(root: &Path, path: &Path) -> AppResult<()> {
+    let parent = path.parent().ok_or("Çıktı üst dizini eksik.")?;
+    fs::create_dir_all(parent).map_err(|e| format!("Çıktı üst dizini oluşturulamadı: {e}"))?;
+    contained(root, parent)?;
+    if parent.file_name().is_some_and(|n| n == "dist-quick") && contained(root, parent)? != parent {
+        return Err("Hızlı deneme üst dizini doğrudan bir klasör olmalı.".into());
+    }
+    fs::create_dir(path).map_err(|e| format!("Yeni çıktı klasörü oluşturulamadı: {e}"))
+}
+
 pub fn execute(
     root: &Path,
     plan: &Plan,
@@ -491,17 +505,36 @@ pub fn execute(
                 }
             }
         }
-        Target::Python { out } | Target::Sea { out, .. } => {
-            let dir = out.parent().ok_or("Çıktı klasörü bulunamadı.")?;
-            for part in [".tezgah", ".tezgah/dist", ".tezgah/spec", ".tezgah/py-work"] {
+        Target::Python { out, .. } | Target::Sea { out, .. } => {
+            let quick_dir = match &plan.target {
+                Target::Python {
+                    app_dir: Some(dir), ..
+                } => Some(dir),
+                _ => None,
+            };
+            let dir = quick_dir
+                .unwrap_or(out)
+                .parent()
+                .ok_or("Çıktı klasörü bulunamadı.")?;
+            let paths = if quick_dir.is_some() {
+                [
+                    ".tezgah/dist-quick",
+                    ".tezgah/spec-quick",
+                    ".tezgah/py-work-quick",
+                ]
+            } else {
+                [".tezgah/dist", ".tezgah/spec", ".tezgah/py-work"]
+            };
+            for part in paths {
                 let p = root.join(part);
                 if p.exists() {
                     contained(root, &p)?;
+                    if quick_dir.is_some() && contained(root, &p)? != p {
+                        return Err("Hızlı deneme dizini başka bir çıktı konumuna bağlı.".into());
+                    }
                 }
             }
-            fs::create_dir_all(dir.parent().unwrap())
-                .and_then(|_| fs::create_dir(dir))
-                .map_err(|e| format!("Yeni çıktı klasörü oluşturulamadı: {e}"))?;
+            make_job_dir(root, dir)?;
             if let Target::Sea { main, config, .. } = &plan.target {
                 let json = json!({"main":main,"output":out,"disableExperimentalSEAWarning":true});
                 fs::write(config, json.to_string())
@@ -509,7 +542,15 @@ pub fn execute(
             }
         }
         Target::CMake { .. } => return cmake::build(root, plan, cancel, r),
-        Target::Cargo => {}
+        Target::Cargo {
+            quick_dir: Some(dir),
+        } => {
+            fs::create_dir_all(dir).map_err(|e| format!("Hızlı Cargo dizini açılamadı: {e}"))?;
+            if contained(root, dir)? != *dir || !dir.is_dir() {
+                return Err("Hızlı Cargo derleme dizini doğrudan bir klasör olmalı.".into());
+            }
+        }
+        Target::Cargo { quick_dir: None } => {}
     }
     let mut e = Evidence::default();
     for step in &plan.steps {
@@ -517,19 +558,39 @@ pub fn execute(
     }
     cancel.checkpoint()?;
     let validation = Instant::now();
-    let outputs = match &plan.target {
+    let mut outputs = match &plan.target {
         Target::CMake { .. } => unreachable!("CMake uses target-specific execution"),
-        Target::Cargo => e.bins.into_iter().collect::<Vec<_>>(),
+        Target::Cargo { .. } => e.bins.into_iter().collect::<Vec<_>>(),
         Target::Android { dir, .. } => apks(root, dir)?,
         Target::Custom(files) => files.clone(),
-        Target::Python { out } | Target::Sea { out, .. } => vec![out.clone()],
+        Target::Python { out, .. } | Target::Sea { out, .. } => vec![out.clone()],
     };
     if outputs.is_empty() {
         return Err("Araç tamamlandı fakat çalıştırılabilir çıktı bildirmedi. Kütüphane yerine uygulama hedefi seçin.".into());
     }
     for p in &outputs {
-        if !matches!(plan.target, Target::Cargo) {
-            contained(root, p)?;
+        match &plan.target {
+            Target::Cargo { quick_dir: None } => {}
+            Target::Cargo {
+                quick_dir: Some(dir),
+            } => {
+                let real = contained(dir, p)?;
+                if p.parent()
+                    .and_then(Path::file_name)
+                    .and_then(|n| n.to_str())
+                    != Some("debug")
+                    || real
+                        .parent()
+                        .and_then(Path::file_name)
+                        .and_then(|n| n.to_str())
+                        != Some("debug")
+                {
+                    return Err("Cargo hızlı deneme çıktısı beklenen debug dizininde değil.".into());
+                }
+            }
+            _ => {
+                contained(root, p)?;
+            }
         }
         if before.get(p).is_some_and(|s| *s == stamp(p)) && !e.gradle_cached {
             return Err(format!(
@@ -542,6 +603,50 @@ pub fn execute(
             p,
             !matches!(plan.target, Target::Custom(_) | Target::Android { .. }),
         )?;
+    }
+    if let Target::Python {
+        app_dir: Some(app_dir),
+        out,
+    } = &plan.target
+    {
+        let real = contained(root, app_dir)?;
+        if real != *app_dir {
+            return Err("Python hızlı deneme klasörü beklenen çıktı dizininde değil.".into());
+        }
+        contained(&real, out)?;
+        let runtime = contained(&real, &real.join("_internal"))
+            .map_err(|_| "Python paketinin _internal çalışma zamanı dizini eksik.".to_owned())?;
+        if !runtime.is_dir()
+            || fs::read_dir(&runtime)
+                .ok()
+                .and_then(|mut files| files.find_map(Result::ok))
+                .is_none()
+        {
+            return Err(
+                "Python paketinin _internal çalışma zamanı dizini boş veya geçersiz.".into(),
+            );
+        }
+        outputs = vec![real];
+    }
+    if let Target::Android {
+        quick_publish: Some(dir),
+        ..
+    } = &plan.target
+    {
+        make_job_dir(root, dir)?;
+        let mut copies = Vec::with_capacity(outputs.len());
+        for file in outputs {
+            cancel.checkpoint()?;
+            let target = dir.join(file.file_name().ok_or("APK adı eksik.")?);
+            let mut src = File::open(&file).map_err(|e| format!("APK açılamadı: {e}"))?;
+            let mut dst = File::create_new(&target)
+                .map_err(|e| format!("APK kopyası oluşturulamadı: {e}"))?;
+            std::io::copy(&mut src, &mut dst).map_err(|e| format!("APK kopyalanamadı: {e}"))?;
+            drop(dst);
+            validate(&target, false)?;
+            copies.push(target);
+        }
+        outputs = copies;
     }
     if !e.cargo_fresh.is_empty() {
         r.say(
@@ -573,7 +678,7 @@ mod cmake {
 
     const API: &str = ".cmake/api/v1";
     const QUERY: &str = "client-tezgah";
-    const MISSING: &str = "Bu derlemeye ait CMake File API yanıtı yok. CMake 3.15+ ve Release yapılandırması gerekli.";
+    const MISSING: &str = "Bu derlemeye ait CMake File API yanıtı yok. CMake 3.15+ gerekli.";
     #[derive(Debug, PartialEq)]
     struct Application {
         name: String,
@@ -641,6 +746,7 @@ mod cmake {
         bin: Option<&str>,
         run_id: &str,
         ccache: bool,
+        configuration: &str,
     ) -> AppResult<Application> {
         let reply = contained(root, &build.join(API).join("reply")).map_err(|_| MISSING)?;
         let index = fs::read_dir(&reply)
@@ -674,8 +780,8 @@ mod cmake {
         let configs = model["configurations"].as_array().ok_or(MISSING)?;
         let config = configs
             .iter()
-            .find(|c| c["name"] == "Release")
-            .ok_or(MISSING)?;
+            .find(|c| c["name"] == configuration)
+            .ok_or_else(||format!("CMake modelinde {configuration} yapılandırması bulunamadı. Proje bu yapılandırmayı desteklemeli."))?;
         let targets = config["targets"].as_array().ok_or(MISSING)?;
         let mut apps = vec![];
         for t in targets {
@@ -730,7 +836,20 @@ mod cmake {
             ));
         }
         let parent = artifact.ancestors().find(|p| p.exists()).ok_or(MISSING)?;
-        contained(root, parent)?;
+        let real = contained(root, parent)?;
+        if configuration == "Debug" && (!artifact.starts_with(build) || !real.starts_with(build)) {
+            return Err("Hızlı CMake derlemesi için Debug çıktı yolu ayrı derleme dizini içinde olmalı. Projede sabit bir ortak çıktı yolu varsa standart modu kullanın.".into());
+        }
+        if configuration == "Release"
+            && [".tezgah/cmake-debug", ".tezgah/cmake-ccache-debug"]
+                .iter()
+                .any(|p| {
+                    let dir = root.join(p);
+                    artifact.starts_with(&dir) || real.starts_with(&dir)
+                })
+        {
+            return Err("Release hedefi hızlı denemenin çıktı dizinini kullanamaz.".into());
+        }
         Ok(Application {
             name: name.to_string(),
             artifact,
@@ -754,6 +873,7 @@ mod cmake {
             bin,
             run_id,
             build,
+            configuration,
             ccache,
         } = &plan.target
         else {
@@ -780,12 +900,15 @@ mod cmake {
         }
         let mut evidence = Evidence::default();
         invoke(root, configure, &plan.target, &mut evidence, cancel, r)?;
-        let app = selected(root, &build, bin, run_id, ccache)?;
+        let app = selected(root, &build, bin, run_id, ccache, configuration)?;
         let mut step = compile.clone();
         if bin.is_none() {
             step.args.extend(["--target".into(), app.name.clone()]);
         }
-        r.say("log", format!("CMake hedefi: {} • Release", app.name));
+        r.say(
+            "log",
+            format!("CMake hedefi: {} • {configuration}", app.name),
+        );
         let before = if app.artifact.exists() {
             Some(hash(&app.artifact)?)
         } else {
@@ -794,7 +917,7 @@ mod cmake {
         invoke(root, &step, &plan.target, &mut evidence, cancel, r)?;
         let validation = Instant::now();
         // The build tool can re-run configuration. Never certify a target whose output moved.
-        if selected(root, &build, Some(&app.name), run_id, ccache)? != app {
+        if selected(root, &build, Some(&app.name), run_id, ccache, configuration)? != app {
             return Err("CMake hedefi derleme sırasında değişti. Yeniden deneyin.".into());
         }
         let out = contained(root, &app.artifact)?;

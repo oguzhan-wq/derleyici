@@ -4,7 +4,7 @@
 !ifndef BIN_DIR
   !define BIN_DIR "..\target\x86_64-pc-windows-gnu\release"
 !endif
-!define VERSION "0.2.0"
+!define VERSION "0.3.0"
 !define REG_APP "Software\Tezgah"
 !define REG_UNINSTALL "Software\Microsoft\Windows\CurrentVersion\Uninstall\Tezgah"
 !ifndef OUT_FILE

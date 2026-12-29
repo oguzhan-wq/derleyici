@@ -1,10 +1,10 @@
-# Tezgâh 0.2.0
+# Tezgâh 0.3.0
 
 Tezgâh, proje türünü algılayan yerel bir derleme ve paketleme yöneticisidir. Kendi derleyicilerini icat etmez; yerelde kurulu araçları çalıştırır. Proje içeriğini sunucuya yüklemez. Derleme aracı kendi bağımlılıklarını indirmeye çalışabilir.
 
 1. Kurulumdan sonra Başlat menüsünden **Tezgâh**’ı aç.
 2. Kaynak klasörünü veya ZIP dosyasını pencereye bırak.
-3. **Otomatik** profilde **Derle**’yi seç. Gerekirse araç denetiminden eksik olanı öğren.
+3. **Otomatik** profilde derleme türünü seç. **Standart** mevcut proje davranışını korur; **Hızlı Deneme** dağıtım için değil, hızlıca çalıştırıp görmek içindir. Gerekirse araç denetiminden eksik olanı öğren.
 4. Başarılı derlemede çıktı yolu, günlüğünde ise her aşamanın süresi gösterilir.
 5. Gerekirse **Durdur** veya **F8**. İptal tamamlanmadan başarı gösterilmez. Hatada asıl araç çıktısı korunur.
 
@@ -23,12 +23,20 @@ APK üretmek, herhangi bir masaüstü projesini Android’e taşımak değildir.
 
 **Yalnız güvendiğin projeyi derle.** Build adımı proje betiklerini çalıştırabilir. ZIP açılımı ayrı bir kullanıcı dizininde gerçekleşir; kaynak ZIP’e yazılmaz. Orijinal kaynak klasörü seçildiğinde Cargo/Gradle gibi araçlar o projenin normal çıktı ve önbellek dosyalarını oluşturur.
 
+## Hızlı Deneme neyi değiştiriyor?
+
+- Rust ve CMake: Ayrı debug çıktısı. Derleme genellikle daha kısa, çalışan uygulama daha yavaş veya daha büyük olabilir.
+- Python: Çalıştırılabilir dosya, gerekli kitaplıklarıyla bir klasöre yazılır. Tek EXE gerekiyorsa Standart seç.
+- Android: Yalnız debug; proje zaten debug ise hız farkı vaat edilmez.
+- Node ve özel tarif: Hızlı Deneme desteklenmez.
+
 ## Komut satırı
 
 ```text
 tezgah doctor
 tezgah plan --project "C:\Projeler\Ornek" --profile auto
 tezgah build --project "C:\Projeler\Ornek" --profile auto --trusted
+tezgah build --project "C:\Projeler\Ornek" --profile rust --mode quick --trusted
 ```
 
 `--trusted` yalnız kaynağı ve proje betiklerini tanıdığında kullan. Ayrıntılı ayarlar için kaynak paketindeki örneklere bak.

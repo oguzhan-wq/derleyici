@@ -44,13 +44,13 @@ jobs:
         shell: pwsh
         env:
           PYTHONUTF8: '1'
-        run: python -u ci/benchmark_cmake.py
+        run: python -u ci/benchmark_cmake.py --compare-modes
       - name: Build, install, smoke-test and uninstall
         shell: pwsh
         run: ./ci/windows-smoke.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: Tezgah-0.2.0-Windows-x64
+          name: Tezgah-0.3.0-Windows-x64
           path: teslim/
           if-no-files-found: error
           retention-days: 30
@@ -97,4 +97,5 @@ jobs:
           fi
           rustup toolchain install stable --profile minimal
           cargo +stable build --locked --release --bin tezgah
-          python3 -u ci/benchmark_cmake.py --ccache
+          python3 -u ci/check_builds.py --native-only
+          python3 -u ci/benchmark_cmake.py --ccache --compare-modes

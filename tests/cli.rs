@@ -29,6 +29,7 @@ impl Project {
         let result = Command::new(env!("CARGO_BIN_EXE_tezgah"))
             .args([action, "--json", "--project"])
             .arg(&self.0)
+            .env("CARGO_TARGET_DIR", self.0.join("target"))
             .args(flags)
             .output()
             .unwrap();
@@ -528,4 +529,182 @@ fn cmake_ccache_reuses_local_objects_without_external_settings() {
     );
     assert!(!external.0.join("other-cache").exists());
     assert!(!external.0.join("other-remote").exists());
+}
+
+#[test]
+fn modes_are_explicit_and_standard_driver_args_are_unchanged() {
+    let p = Project::new();
+    p.file("Cargo.toml", "");
+    p.file("CMakeLists.txt", "");
+    p.file("gradlew", "");
+    p.file("gradlew.bat", "");
+    p.file("main.py", "");
+    p.file("index.js", "");
+    for profile in ["rust", "cmake", "android", "python", "node"] {
+        let normal = p.run("plan", &["--profile", profile, "--jobs", "1"], true);
+        let standard = p.run(
+            "plan",
+            &["--profile", profile, "--mode", "standard", "--jobs", "1"],
+            true,
+        );
+        // Run IDs differ for the per-run Python/Node directories; compare feature args
+        // or entire invocations where the driver uses fixed build paths.
+        let args = |values: &[Value]| {
+            values
+                .iter()
+                .filter_map(|v| v["message"].as_str())
+                .filter(|s| s.starts_with("  "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let a = args(&normal);
+        let b = args(&standard);
+        if matches!(profile, "python" | "node") {
+            let key = if profile == "python" {
+                "--onefile"
+            } else {
+                "--build-sea"
+            };
+            assert!(a.contains(key) && b.contains(key), "{a}\n{b}");
+        } else {
+            assert_eq!(a, b);
+        }
+    }
+    for (profile, expected, unexpected) in [
+        (
+            "rust",
+            r#""--profile", "dev", "--target-dir", ".tezgah/cargo-quick""#,
+            "--release",
+        ),
+        (
+            "cmake",
+            r#""--config", "Debug""#,
+            "-DCMAKE_BUILD_TYPE=Release",
+        ),
+        ("python", "--onedir", "--onefile"),
+        ("android", ":app:assembleDebug", ":app:assembleRelease"),
+    ] {
+        let plan = p.run("plan", &["--profile", profile, "--mode", "quick"], true);
+        assert!(
+            plan.iter()
+                .any(|v| v["message"].as_str().unwrap().contains(expected)),
+            "{plan:?}"
+        );
+        assert!(!plan
+            .iter()
+            .any(|v| v["message"].as_str().unwrap().contains(unexpected)));
+    }
+    for profile in ["node", "custom"] {
+        let error = p.run("plan", &["--profile", profile, "--mode", "quick"], false);
+        assert!(error.last().unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .contains("desteklenmiyor"));
+    }
+    for mode in ["release", "preview", ""] {
+        let mut flags = vec!["--profile", "cmake", "--mode"];
+        if !mode.is_empty() {
+            flags.push(mode);
+        }
+        p.run("plan", &flags, false);
+    }
+    p.config(json!({"variant":"release"}));
+    p.run(
+        "plan",
+        &["--profile", "android", "--mode", "standard"],
+        true,
+    );
+    let error = p.run("plan", &["--profile", "android", "--mode", "quick"], false);
+    assert!(error.last().unwrap()["message"]
+        .as_str()
+        .unwrap()
+        .contains("variant release"));
+    assert!(!p.0.join(".tezgah").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn quick_native_artifacts_remain_independent_and_match_actual_mode() {
+    fn output(e: &[Value], expected: &str) -> PathBuf {
+        let result = e.last().unwrap();
+        assert_eq!(result["mode"], expected);
+        assert_eq!(result["artifact_type"], "files");
+        result["outputs"][0].as_str().unwrap().into()
+    }
+
+    if Command::new("cargo").arg("--version").output().is_ok() {
+        let p = Project::new();
+        p.file("Cargo.toml","[package]\nname='mode-test'\nversion='0.1.0'\n[[bin]]\nname='mode-test'\npath='main.rs'\n");
+        p.file(
+            "main.rs",
+            "fn main(){println!(\"{}\", if cfg!(debug_assertions) {\"dev\"} else {\"release\"});}",
+        );
+        let quick = output(
+            &p.run("build", &["--trusted", "--mode", "quick"], true),
+            "quick",
+        );
+        let release = output(
+            &p.run("build", &["--trusted", "--mode", "standard"], true),
+            "standard",
+        );
+        assert!(quick.ends_with(".tezgah/cargo-quick/debug/mode-test"));
+        assert!(release.ends_with("release/mode-test"));
+        assert_ne!(quick, release);
+        assert_eq!(Command::new(&quick).output().unwrap().stdout, b"dev\n");
+        assert_eq!(
+            Command::new(&release).output().unwrap().stdout,
+            b"release\n"
+        );
+        assert_eq!(
+            output(
+                &p.run("build", &["--trusted", "--mode", "quick"], true),
+                "quick"
+            ),
+            quick
+        );
+        assert_eq!(
+            Command::new(&release).output().unwrap().stdout,
+            b"release\n"
+        );
+    }
+
+    if ["cmake", "c++", "make"]
+        .iter()
+        .any(|c| Command::new(c).arg("--version").output().is_err())
+    {
+        eprintln!("CMake toolchain not installed; skipping debug/release C++ fixture");
+        return;
+    }
+    let p = Project::new();
+    let c="cmake_minimum_required(VERSION 3.15)\nproject(Modes LANGUAGES CXX)\nadd_executable(mode-test main.cpp)\n";
+    p.file("CMakeLists.txt", c);
+    p.file("main.cpp",
+        "#include <cstdio>\nint main(){\n#ifdef NDEBUG\nstd::puts(\"release\");\n#else\nstd::puts(\"debug\");\n#endif\n}");
+    let quick = output(
+        &p.run("build", &["--trusted", "--mode", "quick"], true),
+        "quick",
+    );
+    let release = output(&p.run("build", &["--trusted"], true), "standard");
+    assert!(quick.starts_with(p.0.join(".tezgah/cmake-debug")));
+    assert!(release.starts_with(p.0.join(".tezgah/cmake")));
+    assert_eq!(Command::new(&quick).output().unwrap().stdout, b"debug\n");
+    assert_eq!(
+        Command::new(&release).output().unwrap().stdout,
+        b"release\n"
+    );
+    assert!(p
+        .run("build", &["--trusted", "--mode", "quick"], true)
+        .iter()
+        .any(|v| v["message"].as_str().unwrap().contains("SHA-256")));
+    assert_eq!(
+        Command::new(&release).output().unwrap().stdout,
+        b"release\n"
+    );
+    p.file("CMakeLists.txt",&format!("{c}set_target_properties(mode-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY \"${{CMAKE_SOURCE_DIR}}/ortak\")\n"));
+    let err = p.run("build", &["--trusted", "--mode", "quick"], false);
+    assert!(err.last().unwrap()["message"]
+        .as_str()
+        .unwrap()
+        .contains("ayrı derleme dizini"));
+    assert!(!p.0.join("ortak").join("mode-test").exists());
 }

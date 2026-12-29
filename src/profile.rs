@@ -21,16 +21,47 @@ struct Config {
     outputs: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Standard,
+    Quick,
+}
+impl Mode {
+    pub fn parse(arg: &str) -> AppResult<Self> {
+        match arg {
+            "standard" => Ok(Self::Standard),
+            "quick" => Ok(Self::Quick),
+            _ => Err("--mode için standard veya quick seçin.".into()),
+        }
+    }
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Quick => "quick",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standart",
+            Self::Quick => "Hızlı deneme",
+        }
+    }
+}
+
 pub enum Target {
-    Cargo,
+    Cargo {
+        quick_dir: Option<PathBuf>,
+    },
     CMake {
         bin: Option<String>,
         run_id: String,
         build: &'static str,
+        configuration: &'static str,
         ccache: bool,
     },
     Python {
         out: PathBuf,
+        app_dir: Option<PathBuf>,
     },
     Sea {
         out: PathBuf,
@@ -40,6 +71,7 @@ pub enum Target {
     Android {
         dir: PathBuf,
         task: String,
+        quick_publish: Option<PathBuf>,
     },
     Custom(Vec<PathBuf>),
 }
@@ -57,6 +89,7 @@ impl Step {
     }
 }
 pub struct Plan {
+    pub mode: Mode,
     pub label: &'static str,
     pub steps: Vec<Step>,
     pub target: Target,
@@ -199,7 +232,14 @@ fn pick_tool(names: &[&str]) -> PathBuf {
         .find_map(|n| tool(n))
         .unwrap_or_else(|| PathBuf::from(names[0]))
 }
-pub fn make(root: &Path, requested: &str, jobs: usize, ccache: bool) -> AppResult<Plan> {
+pub fn make(
+    root: &Path,
+    requested: &str,
+    jobs: usize,
+    ccache: bool,
+    mode: Mode,
+) -> AppResult<Plan> {
+    let quick = mode == Mode::Quick;
     let jobs = jobs.to_string();
     let c: Config = if root.join("tezgah.json").exists() {
         read_config(root, "tezgah.json")?
@@ -210,6 +250,11 @@ pub fn make(root: &Path, requested: &str, jobs: usize, ccache: bool) -> AppResul
     if ccache && profile != "cmake" {
         return Err("--compiler-cache ccache yalnızca CMake profilinde destekleniyor.".into());
     }
+    if quick && matches!(profile.as_str(), "node" | "custom") {
+        return Err(format!(
+            "{profile} profilinde hızlı deneme desteklenmiyor. --mode standard kullanın."
+        ));
+    }
     let mut steps = vec![];
     let id = format!(
         "{}-{}",
@@ -219,7 +264,10 @@ pub fn make(root: &Path, requested: &str, jobs: usize, ccache: bool) -> AppResul
             .as_nanos(),
         std::process::id()
     );
-    let dir = root.join(".tezgah").join("dist").join(&id);
+    let dir = root
+        .join(".tezgah")
+        .join(if quick { "dist-quick" } else { "dist" })
+        .join(&id);
     let output = || -> AppResult<PathBuf> {
         let fallback = root
             .file_name()
@@ -237,15 +285,16 @@ pub fn make(root: &Path, requested: &str, jobs: usize, ccache: bool) -> AppResul
             if !root.join("Cargo.toml").is_file() {
                 return Err("Cargo.toml bulunamadı.".into());
             }
-            let mut s = Step::new(
-                pick_tool(&["cargo"]),
-                &[
-                    "build",
-                    "--release",
-                    "--jobs",
-                    &jobs,
-                    "--message-format=json-render-diagnostics",
-                ],
+            const QUICK_CARGO: &str = ".tezgah/cargo-quick";
+            let mut s = Step::new(pick_tool(&["cargo"]), &["build"]);
+            if quick {
+                s.args
+                    .extend(["--profile", "dev", "--target-dir", QUICK_CARGO].map(str::to_owned));
+            } else {
+                s.args.push("--release".into());
+            }
+            s.args.extend(
+                ["--jobs", &jobs, "--message-format=json-render-diagnostics"].map(str::to_owned),
             );
             if let Some(name) = &c.bin {
                 s.args
@@ -255,7 +304,16 @@ pub fn make(root: &Path, requested: &str, jobs: usize, ccache: bool) -> AppResul
                 s.args.push("--locked".into())
             }
             steps.push(s);
-            ("Rust / Cargo • release", Target::Cargo)
+            (
+                if quick {
+                    "Rust / Cargo • dev"
+                } else {
+                    "Rust / Cargo • release"
+                },
+                Target::Cargo {
+                    quick_dir: quick.then(|| root.join(QUICK_CARGO)),
+                },
+            )
         }
         "cmake" => {
             entry(root, "CMakeLists.txt")?;
@@ -263,14 +321,22 @@ pub fn make(root: &Path, requested: &str, jobs: usize, ccache: bool) -> AppResul
                 identifier(name)?;
             }
             let cmake = pick_tool(&["cmake"]);
-            let build_dir = if ccache {
-                ".tezgah/cmake-ccache"
-            } else {
-                ".tezgah/cmake"
+            let build_dir = match (quick, ccache) {
+                (false, false) => ".tezgah/cmake",
+                (false, true) => ".tezgah/cmake-ccache",
+                (true, false) => ".tezgah/cmake-debug",
+                (true, true) => ".tezgah/cmake-ccache-debug",
             };
+            let configuration = if quick { "Debug" } else { "Release" };
             let mut configure = Step::new(
                 &cmake,
-                &["-S", ".", "-B", build_dir, "-DCMAKE_BUILD_TYPE=Release"],
+                &[
+                    "-S",
+                    ".",
+                    "-B",
+                    build_dir,
+                    &format!("-DCMAKE_BUILD_TYPE={configuration}"),
+                ],
             );
             if ccache {
                 let exe=tool("ccache").ok_or("ccache PATH üzerinde bulunamadı. Kurulu ccache kullanın veya bu seçeneği kaldırın.")?;
@@ -293,7 +359,7 @@ pub fn make(root: &Path, requested: &str, jobs: usize, ccache: bool) -> AppResul
                     "--build",
                     build_dir,
                     "--config",
-                    "Release",
+                    configuration,
                     "--parallel",
                     &jobs,
                 ],
@@ -303,11 +369,16 @@ pub fn make(root: &Path, requested: &str, jobs: usize, ccache: bool) -> AppResul
             }
             steps.push(build);
             (
-                "C/C++ / CMake • Release",
+                if quick {
+                    "C/C++ / CMake • Debug"
+                } else {
+                    "C/C++ / CMake • Release"
+                },
                 Target::CMake {
                     bin: c.bin,
                     run_id: id,
                     build: build_dir,
+                    configuration,
                     ccache,
                 },
             )
@@ -362,23 +433,53 @@ pub fn make(root: &Path, requested: &str, jobs: usize, ccache: bool) -> AppResul
                 [
                     "-m",
                     "PyInstaller",
-                    "--onefile",
+                    if quick { "--onedir" } else { "--onefile" },
                     "--noconfirm",
                     "--noupx",
                     "--distpath",
                     &dir.to_string_lossy(),
                     "--workpath",
-                    ".tezgah/py-work",
+                    if quick {
+                        ".tezgah/py-work-quick"
+                    } else {
+                        ".tezgah/py-work"
+                    },
                     "--specpath",
-                    ".tezgah/spec",
+                    if quick {
+                        ".tezgah/spec-quick"
+                    } else {
+                        ".tezgah/spec"
+                    },
                     "--name",
                     name,
                     &src.to_string_lossy(),
                 ]
                 .map(str::to_owned),
             );
+            let (out, app_dir) = if quick {
+                let app_dir = dir.join(name);
+                // PyInstaller 6+ bundle convention; require the sidecar runtime during verification.
+                let index = s.args.len() - 1;
+                s.args.splice(
+                    index..index,
+                    ["--contents-directory".to_owned(), "_internal".to_owned()],
+                );
+                (
+                    app_dir.join(out.file_name().expect("generated name")),
+                    Some(app_dir),
+                )
+            } else {
+                (out, None)
+            };
             steps.push(s);
-            ("Python / PyInstaller • tek dosya", Target::Python { out })
+            (
+                if quick {
+                    "Python / PyInstaller • uygulama klasörü"
+                } else {
+                    "Python / PyInstaller • tek dosya"
+                },
+                Target::Python { out, app_dir },
+            )
         }
         "node" => {
             let pkg: Value = if root.join("package.json").is_file() {
@@ -445,6 +546,9 @@ pub fn make(root: &Path, requested: &str, jobs: usize, ccache: bool) -> AppResul
         "android" => {
             let module = identifier(c.module.as_deref().unwrap_or("app"))?;
             let variant = c.variant.as_deref().unwrap_or("debug");
+            if quick && variant == "release" {
+                return Err("Bu projede Android variant release. Hızlı deneme yalnız debug APK üretir; --mode standard kullanın.".into());
+            }
             let title = match variant {
                 "debug" => "Debug",
                 "release" => "Release",
@@ -470,7 +574,18 @@ pub fn make(root: &Path, requested: &str, jobs: usize, ccache: bool) -> AppResul
             ]);
             steps.push(s);
             let dir = root.join(module).join("build/outputs/apk").join(variant);
-            ("Android / Gradle • APK", Target::Android { dir, task })
+            (
+                if quick {
+                    "Android / Gradle • debug APK"
+                } else {
+                    "Android / Gradle • APK"
+                },
+                Target::Android {
+                    dir,
+                    task,
+                    quick_publish: quick.then_some(root.join(".tezgah/dist-quick").join(&id)),
+                },
+            )
         }
         "custom" => {
             let command = c
@@ -514,6 +629,7 @@ pub fn make(root: &Path, requested: &str, jobs: usize, ccache: bool) -> AppResul
         _ => return Err(format!("Bilinmeyen profil: {profile}")),
     };
     Ok(Plan {
+        mode,
         label,
         steps,
         target,
