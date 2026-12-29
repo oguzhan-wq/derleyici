@@ -49,7 +49,7 @@ struct Project {
 }
 
 #[derive(Eq, PartialEq)]
-struct Identity {
+pub(crate) struct Identity {
     created: Option<SystemTime>,
     #[cfg(unix)]
     unix: (u64, u64),
@@ -177,6 +177,18 @@ fn checked_identity(path: &Path, meta: &fs::Metadata) -> AppResult<Identity> {
         let _ = path;
         Ok(Identity::of(meta))
     }
+}
+
+// Reuse the same OS identity for per-run output ownership. A filesystem
+// without a stable directory ID may still build, but must skip recursive cleanup.
+pub(crate) fn directory_identity(path: &Path) -> Option<Identity> {
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_dir() || !plain(&meta) || native_path(path.canonicalize().ok()?) != path {
+        return None;
+    }
+    #[cfg(not(any(windows, unix)))]
+    meta.created().ok()?;
+    checked_identity(path, &meta).ok()
 }
 
 fn native_local(path: &Path) -> bool {

@@ -24,6 +24,8 @@ Aynı kaynak ve yerel önbellek şartlarında soğuk/ılık denemeleri ayrı öl
 
 Masaüstü penceresi, yalnızca o derlemeye ait özel bir iptal işareti gönderir. Windows’ta alt araç, uygulamaya ait bir Job Object içine alındıktan sonra başlar. Linux’ta komut ayrı süreç grubunda yürür. İptalde başarı çıktısı üretilmez; kaynak dosyaları ve önceki başarılı çıktılar silinmez. İptal istenebilen Android derlemelerinde Gradle kalıcı daemon kullanılmaz. Aşama süreleri, alt aracı çalıştırıp çıkışını almaya kadar geçen süredir; ağ veya disk de bu sürenin parçası olabilir.
 
+Python, Node.js, Go ve hızlı APK kopyaları için her çalıştırmaya ayrı bir çıktı klasörü açılır. Hata veya iptalde yalnızca o iş için açılan klasör, dosya sistemi kimliği hâlâ aynıysa temizlenir. Kimlik doğrulanamazsa, klasör değiştirilmişse veya işlem engellenirse günlükte uyarı görünür. Bu temizlik eski paketleri, Gradle'ın kendi çıktılarını, Cargo/CMake çalışma dizinlerini ya da özel komutların yazdığı dosyaları kapsamaz. Hızlı APK kopyasında iptal, büyük dosyalar aktarılırken de denetlenir. Doğrulama ve son iptal kontrolünden sonra tamamlanan iş, geç gelen durdurma isteğiyle iptal edilmiş sayılmaz.
+
 ## Deneme çıktısı dağıtım çıktısı değildir
 
 Standart mod mevcut araç argümanlarını korur. Hızlı Deneme farklı amaçla çalışır: Rust dev, CMake Debug, Python uygulama klasörü ve Android debug. Standart ve Hızlı Deneme sonuçları farklı çalışma/çıktı yollarına ayrılır; yapılandırma ve önbellek bilgileri birbirine karışmaz. Windows’ta debug derlemesi ilgili derleyicinin debug çalışma zamanına ihtiyaç duyabilir. Deneme modunda hız ve boyut farkı gerçek iş yüküne göre ölçülmelidir.

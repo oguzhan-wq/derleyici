@@ -1,7 +1,7 @@
 name: Tezgah kurulum paketi
 on:
   push:
-    branches: [main]
+    branches: [main, deneme/surum-073]
   workflow_dispatch:
 permissions:
   contents: read
@@ -45,6 +45,9 @@ jobs:
         env:
           PYTHONUTF8: '1'
         run: python -u ci/check_builds.py
+      - name: Check default and opt-in Ninja builds with MSVC
+        shell: pwsh
+        run: ./ci/check-cmake-ninja.ps1
       - name: Build, edit and execute native Go EXEs
         shell: pwsh
         env:
@@ -70,7 +73,7 @@ jobs:
         run: ./ci/windows-smoke.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: Tezgah-0.7.2-Windows-x64
+          name: Tezgah-0.7.3-Windows-x64
           path: teslim/
           if-no-files-found: error
           retention-days: 30
@@ -112,11 +115,12 @@ jobs:
         env:
           CMAKE_GENERATOR: Ninja
         run: |
-          if ! command -v ccache >/dev/null; then
+          if ! command -v ccache >/dev/null || ! command -v ninja >/dev/null; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends ccache
+            sudo apt-get install -y --no-install-recommends ccache ninja-build
           fi
           rustup toolchain install stable --profile minimal
           cargo +stable build --locked --release --bin tezgah
           python3 -u ci/check_builds.py --native-only
+          CMAKE_GENERATOR='Unix Makefiles' python3 -u ci/check_cmake_ninja.py target/release/tezgah --ccache
           python3 -u ci/benchmark_cmake.py --ccache --compare-modes

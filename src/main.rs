@@ -162,7 +162,7 @@ fn doctor(r: Reporter) {
     );
     for name in [
         "cargo", "go", "python", "python3", "py", "node", "java", "cmake", "cl", "clang++", "g++",
-        "ccache",
+        "ninja", "ccache",
     ] {
         r.say(
             "tool",
@@ -208,7 +208,7 @@ fn run_with_cancel(
             return Ok(());
         }
         "--help" | "-h" => {
-            r.say("log","tezgah doctor [--json]\ntezgah batch --file <kuyruk.json> [--plan|--trusted] [--continue-on-error] [--cancel-file <yol>] [--json]\ntezgah cache --project <klasör> [--json]\ntezgah verify --file <exe|apk> [--sha256 <hash>] [--json]\ntezgah plan --project <klasör|zip> [--profile auto|python|rust|go|node|cmake|android|custom] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--reuse-zip] [--json]\ntezgah build --project <klasör|zip> --trusted [--profile ...] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--reuse-zip] [--cancel-file <yol>] [--json]\n--mode quick: Cargo dev, CMake Debug, PyInstaller 6+ klasör paketi, Android debug APK. Go, Node ve özel komutlarda desteklenmez.\n--reuse-zip: Yalnızca Python ZIP’leri. Aynı arşiv tekrar seçildiğinde doğrulanmış kaynakları ve ara dosyaları kullanır; paketleme yine çalışır.\n--compiler-cache ccache: CMake + Ninja/Makefiles için yerel derleyici önbelleği (önceden kurulu ccache gerekli).\n--jobs: Cargo, Go, CMake ve Gradle için eşzamanlı iş sayısı. Varsayılan: kullanılabilir işlemcilerin yarısı (1–4).\nYalnızca güvendiğiniz projeleri derleyin. Derleme, kod çalıştırabilir ve araçlar bağımlılık indirebilir.");
+            r.say("log","tezgah doctor [--json]\ntezgah batch --file <kuyruk.json> [--plan|--trusted] [--continue-on-error] [--cancel-file <yol>] [--json]\ntezgah cache --project <klasör> [--json]\ntezgah verify --file <exe|apk> [--sha256 <hash>] [--json]\ntezgah plan --project <klasör|zip> [--profile auto|python|rust|go|node|cmake|android|custom] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--reuse-zip] [--python-compression standard|fast] [--json]\ntezgah build --project <klasör|zip> --trusted [--profile ...] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--reuse-zip] [--python-compression standard|fast] [--cancel-file <yol>] [--json]\n--mode quick: Cargo dev, CMake Debug, PyInstaller 6+ klasör paketi, Android debug APK. Go, Node ve özel komutlarda desteklenmez.\n--python-compression fast: Python Standart modunda tek dosya için hızlı sıkıştırma (dosya büyüyebilir). standard: PyInstaller varsayılanını kullan. Belirtmezseniz proje veya mevcut ortam geçerlidir.\n--reuse-zip: Yalnızca Python ZIP’leri. Aynı arşiv tekrar seçildiğinde doğrulanmış kaynakları ve ara dosyaları kullanır; paketleme yine çalışır.\n--compiler-cache ccache: CMake + Ninja/Makefiles için yerel derleyici önbelleği (önceden kurulu ccache gerekli).\n--jobs: Cargo, Go, CMake ve Gradle için eşzamanlı iş sayısı. Varsayılan: kullanılabilir işlemcilerin yarısı (1–4).\nYalnızca güvendiğiniz projeleri derleyin. Derleme, kod çalıştırabilir ve araçlar bağımlılık indirebilir.");
             return Ok(());
         }
         _ => return Err("Geçersiz komut. Yardım: tezgah --help".into()),
@@ -216,6 +216,7 @@ fn run_with_cancel(
     let mut path = None;
     let mut cancel_path = None;
     let mut compiler_cache = false;
+    let mut compression = None;
     let mut reuse_zip = false;
     let mut profile = "auto";
     let mut mode = Mode::Standard;
@@ -229,6 +230,16 @@ fn run_with_cancel(
             "--trusted" => trusted = true,
             "--reuse-zip" => reuse_zip = true,
             "--mode" => mode = Mode::parse(it.next().ok_or("--mode için değer eksik.")?)?,
+            "--python-compression" => {
+                if compression.is_some() {
+                    return Err("--python-compression yalnızca bir kez verilebilir.".into());
+                }
+                let value = it.next().ok_or("--python-compression için değer eksik.")?;
+                compression = Some(
+                    profile::Compression::parse(value)
+                        .map_err(|e| format!("--python-compression: {e}"))?,
+                );
+            }
             "--compiler-cache" => {
                 if it.next().map(String::as_str) != Some("ccache") {
                     return Err("--compiler-cache için yalnızca ccache destekleniyor.".into());
@@ -301,7 +312,10 @@ fn run_with_cancel(
         jobs,
         compiler_cache,
         mode,
-        reuse_zip,
+        profile::PythonOptions {
+            reuse_zip,
+            compression,
+        },
         batch_cancel.is_some(),
     )?;
     r.say("plan", format!("Kaynak: {}", root.display()));
@@ -351,8 +365,9 @@ fn run_with_cancel(
         r.say("plan", "CMake File API ile tek uygulama hedefi seçilir. Birden fazla hedef varsa tezgah.json içine bin ekleyin.");
     }
     if action == "build" {
+        // execute checks cancellation before committing its output. A later
+        // signal must not turn an already published build into a cancellation.
         let outputs = engine::execute(&workspace, &plan, cancel, r)?;
-        cancel.checkpoint()?;
         r.finish(&outputs, &plan, start.elapsed().as_millis());
     } else {
         cancel.checkpoint()?;

@@ -12,6 +12,24 @@ Gerekirse proje kökünde UTF-8 kodlu bir `tezgah.json` oluşturun. Yoksa Tezgâ
 
 Node CLI için `profile` değerini `node`, `entry` değerini `dist/cli.cjs` gibi bir giriş noktası yapın. Bağımlı çok dosyalı projede CommonJS paketini önceden üretin veya projeye yerel esbuild’i kurun. Native eklentiler, dosyadan şablon okuma ve dinamik import için proje düzeyinde ayrıca paketleme ayarı gerekebilir.
 
+## Python: hızlı sıkıştırma
+
+```json
+{"profile":"python","entry":"main.py","name":"Siparis","python_compression":"fast"}
+```
+
+**Standart** modda tek dosya üretmeye devam eder. Tezgâh, PyInstaller’ın iki arşivinde de zlib düzeyini 1’e indirir. Özellikle büyük paketlerde ilk derleme ve kod değişikliği sonrası paketleme kısalabilir; dosya büyüyebilir. Bağımlılık analizi atlanmaz. **Hızlı deneme** modunda proje sıkıştırma ayarı uygulanmaz, çıktı yine klasördür.
+
+Komut satırında `plan` ve `build` için `--python-compression fast` veya `--python-compression standard` seçimi proje ayarından önceliklidir. Bayrak yalnızca Python profilinin **Standart** modunda geçerlidir. `standard`, PyInstaller’ın kendi sıkıştırma düzeylerini kullanır ve bu işlem için dış sıkıştırma değişkenini kaldırır. Bayrağı ve `python_compression` alanını kullanmazsanız mevcut ortam ayarı korunur. Tezgâh sistem ayarını değiştirmez. Seçim ve etkin sıkıştırma düzeyi, eski paketlerin yanlışlıkla kullanılmaması için ara dosya denetimine dahildir. Planı görüntülemek Python çalıştırmaz. Derlemede, etkin Python ortamındaki [PyInstaller arşiv yazıcılarının](https://github.com/pyinstaller/pyinstaller/blob/v6.22.3/PyInstaller/archive/writers.py) ayarı desteklediği kontrol edilir. Destek doğrulanamazsa işlem açıklayıcı hatayla durur. Denenen sürüm: PyInstaller 6.22.3.
+
+Karşılaştırma için temiz bir Python 3.12 sanal ortamında `ci/python_fixture/requirements.txt` dosyasındaki paketleri kullanın:
+
+```text
+python ci/benchmark_python_compression.py --cli target/release/tezgah.exe --rounds 2 --report python-compression.json
+```
+
+Deney, iki ayarı ayrı geçici dizinlerde dönüşümlü sırayla dener. Her çıktıyı kaynaklardan ayrı çalıştırır; yardımcı modül değişince Excel hesaplarını, görselin tüm piksellerini ve paket içindeki ana betiğin sıkıştırmasını kontrol eder. Windows ve Linux sürelerini birbirine karıştırmayın.
+
 ## Python: paket dosyaları ve dinamik modüller
 
 ```json
@@ -39,6 +57,22 @@ Yalnızca dağıtılmasını istediğin dosyaları açıkça yaz. Anahtarlar, gi
 ```
 
 Rust uygulamasında `bin`, Cargo’daki uygulama hedefinin adıdır. CMake için `profile` değeri `cmake`; birden çok uygulama varsa `bin` değeri CMake `add_executable` hedefinin adıdır. Verilen `OUTPUT_NAME` ile hedef adını karıştırmayın.
+
+### CMake için isteğe bağlı Ninja
+
+```json
+{"profile":"cmake","cmake_generator":"ninja"}
+```
+
+Ninja, CMake ve uygun bir C/C++ derleyicisi önceden kurulmuş olmalı. **Araçları denetle** veya `tezgah doctor` ile Ninja'nın PATH üzerinde bulunup bulunmadığını kontrol edin. Windows'ta MSVC kullanıyorsanız normal Başlat kısayolu derleyici ortamını yüklemeyebilir. Visual Studio'nun **x64 Native Tools Command Prompt** penceresinden, kurulum yolunu değiştirmediyseniz şu komutla açın:
+
+```bat
+"%LOCALAPPDATA%\Programs\Tezgah\tezgah-masa.exe"
+```
+
+`cmake_generator` alanını kaldırdığınızda CMake yeniden kendi varsayılanını kullanır.
+
+Ninja, Hızlı Deneme ve ccache birleşimleri ayrı yapı dizinleri kullanır. Ninja için uygulama çıktısı o derlemenin kendi dizininde kalmalıdır. Projede sabit bir ortak çıktı yolu varsa `RUNTIME_OUTPUT_DIRECTORY` ayarını `${CMAKE_BINARY_DIR}/bin` gibi bir dizine göre tanımlayın veya varsayılan üreticiyi kullanın. Hız ve bellek kullanımı projeye göre değişir.
 
 ## Go
 

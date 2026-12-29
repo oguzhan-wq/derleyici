@@ -1,4 +1,4 @@
-"""Assert installed Win32 controls and that two Plan actions reach the actual CLI."""
+"""Assert installed Win32 controls and actual, non-executing CLI plan actions."""
 import ctypes as c
 from ctypes import wintypes as w
 import os
@@ -101,6 +101,62 @@ def main():
             assert not (p / "target").exists(), "Planning must not build project sources"
             assert not enabled(cancel), "Plan must not leave a cancellation job"
             print("Windows Win32 controls: Standard and Quick plan transitions verified.")
+
+            profile, fast, hint = [get_item(hwnd, i) for i in (104, 125, 120)]
+            assert all((profile, fast, hint)), "Missing Python compression controls"
+            assert not visible(fast) and not enabled(fast)
+
+            def select(control, control_id, index):
+                send(control, 0x014E, index)  # CB_SETCURSEL
+                send(hwnd, 0x0111, (1 << 16) | control_id, control)  # CBN_SELCHANGE
+
+            def set_source(path):
+                value = c.create_unicode_buffer(path)
+                send(paths, 0x000C, 0, c.addressof(value))
+
+            def python_plan(expect_fast, expect_quick=False):
+                def condition():
+                    current = text(log)
+                    if ("Plan hazır" in current and "PyInstaller" in current and enabled(plan)):
+                        assert ("hızlı sıkıştırma (dosya büyüyebilir)" in current) == expect_fast, current
+                        assert ('"--onedir"' in current) == expect_quick, current
+                        assert ('"--onefile"' in current) != expect_quick, current
+                        return True
+                    return False
+
+                after(lambda: send(hwnd, 0x0111, 105, plan), condition, 15)
+                assert not (project / ".tezgah").exists()
+                assert not (project / "should-not-run").exists()
+
+            project = p / "Python Örnek"
+            project.mkdir()
+            (project / "main.py").write_text(
+                "from pathlib import Path\nPath('should-not-run').touch()\n", encoding="utf-8")
+            select(profile, 104, 2)  # Python / PyInstaller
+            select(mode, 119, 0)  # Standard
+            set_source(f'"{project}"')
+            assert visible(fast) and enabled(fast) and not visible(hint)
+            assert send(fast, 0x00F0) == 0  # BM_GETCHECK
+            send(fast, 0x00F1, 1)  # BM_SETCHECK
+            send(hwnd, 0x0111, 125, fast)
+            python_plan(expect_fast=True)
+            assert text(paths) == str(project) and send(fast, 0x00F0) == 1
+
+            select(mode, 119, 1)  # Quick application directory
+            assert not visible(fast) and not enabled(fast) and visible(hint)
+            assert send(fast, 0x00F0) == 0
+            python_plan(expect_fast=False, expect_quick=True)
+            select(mode, 119, 0)
+            assert visible(fast) and enabled(fast) and send(fast, 0x00F0) == 0
+            python_plan(expect_fast=False)
+
+            # Not selecting the checkbox does not override the project's preference.
+            config = project / "tezgah.json"
+            before = b'{"profile":"python","python_compression":"fast"}'
+            config.write_bytes(before)
+            python_plan(expect_fast=True)
+            assert config.read_bytes() == before and send(fast, 0x00F0) == 0
+            print("Windows Win32 controls: default, opt-in and inherited Python compression plans verified.")
         finally:
             if hwnd:
                 post(hwnd, 0x0010, 0, 0)  # WM_CLOSE

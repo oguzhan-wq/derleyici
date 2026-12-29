@@ -154,6 +154,9 @@ mod runner {
         pub fn supported(self, profile: &str) -> bool {
             self == Self::Standard || !matches!(profile, "node" | "custom" | "go")
         }
+        pub fn supports_fast_python_compression(self, profile: &str) -> bool {
+            self == Self::Standard && profile == "python"
+        }
     }
     pub const MODES: [Mode; 2] = [Mode::Standard, Mode::Quick];
 
@@ -314,6 +317,7 @@ mod runner {
         pub workers: usize,
         pub mode: Mode,
         pub reuse_zip: bool,
+        pub fast_python_compression: bool,
     }
     impl Selection {
         pub fn new(profile: usize, workers: usize, mode: Mode) -> Self {
@@ -322,6 +326,7 @@ mod runner {
                 workers,
                 mode,
                 reuse_zip: false,
+                fast_python_compression: false,
             }
         }
     }
@@ -344,6 +349,21 @@ mod runner {
                 self.selection.mode.label(), WORKERS.get(self.selection.workers).copied().unwrap_or("Belirsiz"),
                 if self.selection.reuse_zip { "Yeniden kullan" } else { "Kapalı" }
             );
+            if PROFILES
+                .get(self.selection.profile)
+                .is_some_and(|(profile, _)| {
+                    self.selection
+                        .mode
+                        .supports_fast_python_compression(profile)
+                })
+            {
+                let value = if self.selection.fast_python_compression {
+                    "Hızlı (pencere seçimi)"
+                } else {
+                    "Proje ayarı veya varsayılan"
+                };
+                let _ = write!(report, "Python tek EXE sıkıştırma tercihi: {value}\r\n");
+            }
             match result {
                 Ok(Completion::Finished(Some(out))) => {
                     let unit = if out.kind == ArtifactKind::ApplicationDirectory {
@@ -533,6 +553,7 @@ mod runner {
             workers,
             mode,
             reuse_zip,
+            fast_python_compression,
         } = selection;
         if job == Job::Doctor {
             return Ok(vec!["doctor".into(), "--json".into()]);
@@ -573,6 +594,14 @@ mod runner {
                 return Err("Çalışma alanı yalnızca Python ZIP dosyaları için korunabilir.".into());
             }
             a.push("--reuse-zip".into());
+        }
+        if fast_python_compression {
+            if !mode.supports_fast_python_compression(p) {
+                return Err(
+                    "Hızlı sıkıştırma için Python profilini ve Standart modu seçin.".into(),
+                );
+            }
+            a.extend(["--python-compression".into(), "fast".into()]);
         }
         a.push("--mode".into());
         a.push(mode.cli().into());
@@ -1075,6 +1104,7 @@ mod runner {
             let measured = std::mem::take(&mut summary.metrics);
             let mut selection = Selection::new(2, 1, Mode::Standard);
             selection.reuse_zip = true;
+            selection.fast_python_compression = true;
             let job = stats(selection, measured);
             let result = summary.finish(true, Some(0), Some(Mode::Standard), 0);
             let report = job.redacted(&result);
@@ -1085,6 +1115,7 @@ mod runner {
                 "1 işçi",
                 "Python  /  PyInstaller",
                 "Yeniden kullan",
+                "Python tek EXE sıkıştırma tercihi: Hızlı (pencere seçimi)",
                 "Başarılı | 2 dosya",
                 "Çıkış kodu: 0",
                 "Arşiv hazırlığı: 2 ms",
@@ -1103,6 +1134,10 @@ mod runner {
             for path in paths {
                 assert!(!report.contains(path.file_name().unwrap().to_str().unwrap()));
             }
+            selection.fast_python_compression = false;
+            assert!(stats(selection, Metrics::default())
+                .redacted(&result)
+                .contains("Python tek EXE sıkıştırma tercihi: Proje ayarı veya varsayılan"));
         }
 
         #[test]
@@ -1293,6 +1328,46 @@ mod runner {
             }
             fs::remove_file(zip).unwrap();
             fs::remove_dir(dir).unwrap();
+        }
+
+        #[test]
+        fn fast_compression_is_an_optional_override_for_explicit_standard_python() {
+            let path = Path::new(r"C:\Benim Projem");
+            for (profile, (key, _)) in PROFILES.iter().enumerate() {
+                for mode in MODES {
+                    let mut selection = Selection::new(profile, 2, mode);
+                    for job in [Job::Plan, Job::Build] {
+                        if let Ok(args) = arguments(job, path, selection, job == Job::Build, None) {
+                            assert!(!args.iter().any(|a| a == "--python-compression"));
+                        }
+                    }
+                    selection.fast_python_compression = true;
+                    for job in [Job::Plan, Job::Build] {
+                        let args = arguments(job, path, selection, job == Job::Build, None);
+                        if *key == "python" && mode == Mode::Standard {
+                            let args = args.unwrap();
+                            assert_eq!(
+                                args.iter().filter(|x| *x == "--python-compression").count(),
+                                1
+                            );
+                            assert!(args
+                                .windows(2)
+                                .any(|a| a[0] == "--python-compression" && a[1] == "fast"));
+                            assert!(args
+                                .windows(2)
+                                .any(|a| a[0] == "--mode" && a[1] == "standard"));
+                            assert_eq!(args.iter().any(|a| a == "--trusted"), job == Job::Build);
+                            assert!(arguments(Job::Build, path, selection, false, None).is_err());
+                        } else {
+                            assert!(args.is_err());
+                        }
+                    }
+                    assert_eq!(
+                        arguments(Job::Doctor, path, selection, false, None).unwrap(),
+                        ["doctor", "--json"]
+                    );
+                }
+            }
         }
 
         #[test]
@@ -1605,6 +1680,7 @@ mod gui {
     const PREVIOUS: i32 = 122;
     const REUSE: i32 = 123;
     const COPY_PATH: i32 = 124;
+    const FAST_PYTHON: i32 = 125;
     const INK: u32 = 0x292821;
     const MUTED: u32 = 0x696960;
     const TEAL: u32 = 0x655007;
@@ -1614,8 +1690,19 @@ mod gui {
     const COPPER: u32 = 0x286ecb;
     const INVERSE: u32 = 0xeef6ee;
     const DARK: u32 = 0x282620;
-    const BUTTONS: [i32; 11] = [
-        PATH, PASTE, DIR, ARCHIVE, PROFILE, JOBS, MODE, PLAN, BUILD, DOCTOR, REUSE,
+    const BUTTONS: [i32; 12] = [
+        PATH,
+        PASTE,
+        DIR,
+        ARCHIVE,
+        PROFILE,
+        JOBS,
+        MODE,
+        PLAN,
+        BUILD,
+        DOCTOR,
+        REUSE,
+        FAST_PYTHON,
     ];
     struct Running {
         channel: Receiver<Event>,
@@ -1743,6 +1830,15 @@ mod gui {
             SendMessageW(toggle, 0xf1, 0, 0); // BM_SETCHECK
         }
         ShowWindow(toggle, if zip { 8 } else { 0 });
+        let offer_fast =
+            mode.supports_fast_python_compression(profile) && !source.trim().is_empty();
+        let fast = GetDlgItem(h, FAST_PYTHON);
+        if !offer_fast {
+            SendMessageW(fast, 0xf1, 0, 0); // BM_SETCHECK
+        }
+        ShowWindow(fast, if offer_fast { 8 } else { 0 });
+        EnableWindow(fast, (offer_fast && !busy()) as i32);
+        ShowWindow(GetDlgItem(h, MODE_HINT), if offer_fast { 0 } else { 8 });
         for id in [PLAN, BUILD] {
             EnableWindow(GetDlgItem(h, id), ready as i32);
         }
@@ -1807,6 +1903,9 @@ mod gui {
     unsafe fn reset_selection(h: H, id: i32) {
         if matches!(id, PATH | PROFILE) {
             SendMessageW(GetDlgItem(h, REUSE), 0xf1, 0, 0);
+        }
+        if matches!(id, PATH | PROFILE | MODE) {
+            SendMessageW(GetDlgItem(h, FAST_PYTHON), 0xf1, 0, 0);
         }
         clear_outputs(h, id == PATH);
         set(
@@ -2121,6 +2220,11 @@ mod gui {
             return;
         }
         let raw = get(GetDlgItem(h, PATH));
+        let (mode, profile_key) = chosen(h);
+        let fast = GetDlgItem(h, FAST_PYTHON);
+        let fast_python_compression = job != Job::Doctor
+            && mode.supports_fast_python_compression(profile_key)
+            && SendMessageW(fast, 0xf0, 0, 0) == 1; // BM_GETCHECK
         let selected = if job == Job::Doctor {
             PathBuf::new()
         } else {
@@ -2128,6 +2232,11 @@ mod gui {
                 Ok(path) => {
                     if path != Path::new(&raw) {
                         set(GetDlgItem(h, PATH), &path.to_string_lossy());
+                        // Normalizing a quoted path or manifest to its project
+                        // sends EN_CHANGE but does not change the chosen source.
+                        if fast_python_compression {
+                            SendMessageW(fast, 0xf1, 1, 0);
+                        }
                     }
                     path
                 }
@@ -2140,8 +2249,8 @@ mod gui {
         };
         let profile = selected_index(h, PROFILE);
         let jobs = selected_index(h, JOBS);
-        let (mode, profile_key) = chosen(h);
         let mut selection = Selection::new(profile, jobs, mode);
+        selection.fast_python_compression = fast_python_compression;
         selection.reuse_zip = job != Job::Doctor
             && zip_candidate(&selected.to_string_lossy(), profile_key)
             && SendMessageW(GetDlgItem(h, REUSE), 0xf0, 0, 0) == 1; // BM_GETCHECK
@@ -2173,7 +2282,12 @@ mod gui {
             } else {
                 ""
             };
-            let q = format!("Proje betikleri Windows hesabınızla kod çalıştırabilir ve internetten bağımlılık indirebilir.\n\nKaynak: {}\nProfil: {label}\nDerleme türü: {build_label}{note}\nParalel iş: {workers}{reuse}\n\nBu kaynağa güveniyor ve derlemeyi başlatmak istiyor musunuz?",selected.display());
+            let compression = if selection.fast_python_compression {
+                "\nPython tek EXE: Hızlı sıkıştırma seçildi. Dosya büyüyebilir."
+            } else {
+                ""
+            };
+            let q = format!("Proje betikleri Windows hesabınızla kod çalıştırabilir ve internetten bağımlılık indirebilir.\n\nKaynak: {}\nProfil: {label}\nDerleme türü: {build_label}{note}\nParalel iş: {workers}{reuse}{compression}\n\nBu kaynağa güveniyor ve derlemeyi başlatmak istiyor musunuz?",selected.display());
             if MessageBoxW(
                 h,
                 wide(&q).as_ptr(),
@@ -2506,6 +2620,7 @@ mod gui {
         place(MODE_LABEL, modes_x, 190, dp(174), dp(22));
         place(MODE, modes_x, 218, dp(174), dp(125));
         place(MODE_HINT, dp(29), 249, w - dp(335), dp(23));
+        place(FAST_PYTHON, dp(29), 249, w - dp(335), dp(23));
         place(REUSE, dp(29), 273, w - dp(335), dp(24));
         place(PLAN, w - dp(286), 257, dp(109), dp(39));
         place(BUILD, w - dp(165), 257, dp(137), dp(39));
@@ -2616,6 +2731,14 @@ mod gui {
                 control(
                     h,
                     "BUTTON",
+                    FAST_PYTHON,
+                    "Hızlı sı&kıştırma (EXE büyüyebilir)",
+                    0x3,
+                    4,
+                );
+                control(
+                    h,
+                    "BUTTON",
                     REUSE,
                     "Python ZIP çalışma alanını yeniden kulla&n",
                     0x3,
@@ -2635,7 +2758,7 @@ mod gui {
                 control(h, "BUTTON", COPY_PATH, "Yolu kopya&la", 0xb, 1);
                 control(h, "BUTTON", REVEAL, "Dosya konumu", 0xb, 1);
                 SendMessageW(out, 0xc5, 400000, 0);
-                if (PATH..=COPY_PATH).any(|id| GetDlgItem(h, id) == 0) {
+                if (PATH..=FAST_PYTHON).any(|id| GetDlgItem(h, id) == 0) {
                     return -1;
                 }
                 update_actions(h);
@@ -2669,7 +2792,12 @@ mod gui {
                     0
                 }
             }
-            0x133 | 0x138 | 0x135 if m != 0x135 || l == GetDlgItem(h, REUSE) => {
+            0x133 | 0x138 | 0x135
+                if m != 0x135
+                    || [REUSE, FAST_PYTHON]
+                        .iter()
+                        .any(|&id| l == GetDlgItem(h, id)) =>
+            {
                 let (idx, bg, ink) = if l == GetDlgItem(h, LOG) {
                     (2, DARK, INVERSE)
                 } else if l == GetDlgItem(h, STATUS_LABEL) {
@@ -2681,7 +2809,10 @@ mod gui {
                         TEAL
                     };
                     (0, PAPER, col)
-                } else if l == GetDlgItem(h, REUSE) {
+                } else if [REUSE, FAST_PYTHON]
+                    .iter()
+                    .any(|&id| l == GetDlgItem(h, id))
+                {
                     (0, PAPER, INK)
                 } else if l == GetDlgItem(h, LOG_LABEL)
                     || l == GetDlgItem(h, PROFILE_LABEL)
@@ -2713,7 +2844,7 @@ mod gui {
                         COPY_PATH => output_action(h, OutputAction::CopyPath),
                         REPORT => copy_report(h),
                         PREVIOUS => show_previous(h),
-                        REUSE => reset_selection(h, id),
+                        REUSE | FAST_PYTHON => reset_selection(h, id),
                         ARCHIVE => archive(h),
                         DOCTOR => begin(h, Job::Doctor),
                         PLAN => begin(h, Job::Plan),
@@ -2807,7 +2938,17 @@ mod gui {
             }
             (false, 0x0d) => {
                 if [
-                    PASTE, DIR, ARCHIVE, REUSE, PLAN, BUILD, DOCTOR, REVEAL, REPORT, PREVIOUS,
+                    PASTE,
+                    DIR,
+                    ARCHIVE,
+                    FAST_PYTHON,
+                    REUSE,
+                    PLAN,
+                    BUILD,
+                    DOCTOR,
+                    REVEAL,
+                    REPORT,
+                    PREVIOUS,
                     COPY_PATH,
                 ]
                 .iter()
@@ -2976,6 +3117,38 @@ mod gui {
             assert!(get(child(MODE_HINT)).contains("Yalnız Python"));
             set(child(PATH), r"C:\Ödev\Yeni.zip");
             assert!(visible(REUSE) && !checked());
+
+            let fast = child(FAST_PYTHON);
+            let is_fast_checked = || SendMessageW(fast, 0xf0, 0, 0) == 1;
+            let choose = |id, value| {
+                SendMessageW(child(id), 0x14e, value, 0); // CB_SETCURSEL
+                SendMessageW(h, 0x111, (1 << 16) | id as usize, child(id)); // CBN_SELCHANGE
+            };
+            assert!(!visible(FAST_PYTHON) && !enabled(FAST_PYTHON) && !is_fast_checked());
+            let python = PROFILES
+                .iter()
+                .position(|(name, _)| *name == "python")
+                .unwrap();
+            choose(PROFILE, python);
+            assert!(visible(FAST_PYTHON) && enabled(FAST_PYTHON) && !is_fast_checked());
+            assert!(visible(REUSE) && !visible(MODE_HINT));
+            SendMessageW(fast, 0xf1, 1, 0);
+            SendMessageW(h, 0x111, FAST_PYTHON as usize, fast);
+            assert!(is_fast_checked());
+            choose(JOBS, 1);
+            assert!(is_fast_checked());
+            choose(MODE, 1);
+            assert!(!visible(FAST_PYTHON) && !enabled(FAST_PYTHON) && !is_fast_checked());
+            assert!(visible(REUSE) && visible(MODE_HINT));
+            choose(MODE, 0);
+            assert!(visible(FAST_PYTHON) && !is_fast_checked());
+            SendMessageW(fast, 0xf1, 1, 0);
+            set(child(PATH), r"C:\Ödev\Proje.zip");
+            assert!(visible(FAST_PYTHON) && !is_fast_checked());
+            SendMessageW(fast, 0xf1, 1, 0);
+            choose(PROFILE, 0);
+            assert!(!visible(FAST_PYTHON) && !is_fast_checked());
+            assert!(visible(REUSE) && visible(MODE_HINT));
 
             let complete = |result| {
                 clear_outputs(h, false);

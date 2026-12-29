@@ -156,6 +156,182 @@ fn python_syntax_before_pyinstaller() {
     assert!(!p.0.join(".tezgah/py-work").exists());
 }
 
+// Only the output directory allocated by this invocation may be discarded.
+// A failed tool may already have written a linkable executable or sidecars.
+fn prior_output(p: &Project, dir: &str) -> PathBuf {
+    let base = p.0.join(".tezgah").join(dir);
+    fs::create_dir_all(base.join("previous")).unwrap();
+    fs::write(base.join("previous/keep"), b"old artifact").unwrap();
+    base
+}
+
+fn only_prior(base: &std::path::Path) {
+    let dirs: Vec<_> = fs::read_dir(base)
+        .unwrap()
+        .map(|d| d.unwrap().path())
+        .collect();
+    assert_eq!(dirs, [base.join("previous")]);
+    assert_eq!(
+        fs::read(base.join("previous/keep")).unwrap(),
+        b"old artifact"
+    );
+}
+
+#[test]
+fn failed_tool_does_not_publish_partial_output_or_empty_slots() {
+    for (profile, mode, file, source) in [
+        ("node", "standard", "index.js", "function ()"),
+        ("python", "standard", "main.py", "if True print('bad')"),
+        ("python", "quick", "main.py", "if True print('bad')"),
+        ("go", "standard", "main.go", "package main\nfunc main( {}"),
+    ] {
+        let p = Project::new();
+        p.file(file, source);
+        if profile == "go" {
+            p.file("go.mod", "module example.invalid/broken\n\ngo 1.18\n");
+        }
+        let base = prior_output(
+            &p,
+            if mode == "quick" {
+                "dist-quick"
+            } else {
+                "dist"
+            },
+        );
+        p.run(
+            "build",
+            &["--trusted", "--profile", profile, "--mode", mode],
+            false,
+        );
+        only_prior(&base);
+        assert_eq!(fs::read_to_string(p.0.join(file)).unwrap(), source);
+    }
+}
+
+#[test]
+fn canceled_or_replaced_output_does_not_consume_older_publications() {
+    if !Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    for replace in [false, true] {
+        let p = Project::new();
+        p.file("index.js", "console.log(1)");
+        let base = prior_output(&p, "dist");
+        // An isolated local esbuild stand-in writes a partial bundle. A second
+        // scenario simulates the folder being moved while the tool is active.
+        fs::create_dir_all(p.0.join("node_modules/esbuild/bin")).unwrap();
+        p.file(
+            "node_modules/esbuild/bin/esbuild",
+            r#"#!/usr/bin/env node
+const fs = require('fs'), path = require('path');
+const out = process.argv.find(a => a.startsWith('--outfile=')).slice(10);
+fs.writeFileSync(out, 'incomplete');
+fs.writeFileSync('started', out);
+if (fs.existsSync('rename')) {
+    const dir = path.dirname(out);
+    fs.renameSync(dir, 'moved');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'unrelated'), 'not ours');
+    process.exit(7);
+}
+fs.writeFileSync('cancel', '');
+setTimeout(() => process.exit(8), 5000);
+"#,
+        );
+        if replace {
+            p.file("rename", "1");
+        }
+        let proc = Command::new(env!("CARGO_BIN_EXE_tezgah"))
+            .args(["build", "--trusted", "--json", "--project"])
+            .arg(&p.0)
+            .arg("--cancel-file")
+            .arg(p.0.join("cancel"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(proc.stdout).unwrap();
+        let rows: Vec<Value> = stdout
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            proc.status.code(),
+            Some(if replace { 1 } else { 130 }),
+            "{stdout}"
+        );
+        assert!(rows.iter().all(|v| v["kind"] != "result"));
+        let out = PathBuf::from(fs::read_to_string(p.0.join("started")).expect(&stdout));
+        if replace {
+            assert_eq!(rows.last().unwrap()["kind"], "error");
+            assert_eq!(
+                fs::read(out.with_file_name("unrelated")).unwrap(),
+                b"not ours"
+            );
+            assert_eq!(
+                fs::read(p.0.join("moved/bundle.cjs")).unwrap(),
+                b"incomplete"
+            );
+        } else {
+            assert_eq!(rows.last().unwrap()["kind"], "canceled");
+            only_prior(&base);
+        }
+        assert_eq!(
+            fs::read(base.join("previous/keep")).unwrap(),
+            b"old artifact"
+        );
+    }
+}
+
+#[test]
+fn failed_quick_apk_copy_is_rolled_back_without_touching_gradle_outputs() {
+    use std::io::Write;
+    let p = Project::new();
+    p.file("gradlew", "echo '> Task :app:packageDebug UP-TO-DATE'\n");
+    p.file(
+        "gradlew.bat",
+        "@echo ^> Task :app:packageDebug UP-TO-DATE\r\n",
+    );
+    let base = prior_output(&p, "dist-quick");
+    let source = p.0.join("app/build/outputs/apk/debug");
+    fs::create_dir_all(&source).unwrap();
+    let artifact = source.join("app.apk");
+    let mut apk = zip::ZipWriter::new(fs::File::create(&artifact).unwrap());
+    apk.start_file(
+        "AndroidManifest.xml",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    apk.write_all(b"test fixture").unwrap();
+    apk.finish().unwrap();
+    let old = fs::read(&artifact).unwrap();
+    let metadata = source.join("output-metadata.json");
+    let element = json!({"outputFile":"app.apk"});
+    fs::write(&metadata, json!({"elements":[element,element]}).to_string()).unwrap();
+    let flags = ["--trusted", "--mode", "quick"];
+    let failed = p.run("build", &flags, false);
+    assert!(
+        failed.last().unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .contains("APK kopyası"),
+        "{failed:?}"
+    );
+    only_prior(&base);
+    assert_eq!(fs::read(&artifact).unwrap(), old);
+    fs::write(&metadata, json!({"elements":[element]}).to_string()).unwrap();
+    let ok = p.run("build", &flags, true);
+    let fresh = PathBuf::from(ok.last().unwrap()["outputs"][0].as_str().unwrap());
+    assert_ne!(fresh, artifact);
+    assert_eq!(fs::read(fresh).unwrap(), old);
+    assert_eq!(
+        fs::read(base.join("previous/keep")).unwrap(),
+        b"old artifact"
+    );
+}
+
 #[test]
 fn cmake_plan_works_offline_with_ambiguous_projects_and_requires_trust() {
     let p = Project::new();

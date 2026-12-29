@@ -29,6 +29,10 @@
       "minLength": 1,
       "description": "Cargo bin veya CMake uygulama hedefinin adı."
     },
+    "cmake_generator": {
+      "const": "ninja",
+      "description": "İsteğe bağlı Ninja üreticisi. Belirtilmezse CMake kendi varsayılanını kullanır."
+    },
     "module": {
       "type": "string",
       "minLength": 1,
@@ -59,6 +63,10 @@
         "type": "string",
         "minLength": 1
       }
+    },
+    "python_compression": {
+      "enum": ["standard", "fast"],
+      "description": "Python, Standart mod: fast daha düşük sıkıştırma kullanır; dosya büyüyebilir. standard PyInstaller varsayılanını seçer. Ortamı devralmak için bu alanı kaldırın."
     },
     "python_data": {
       "type": "array",
@@ -93,6 +101,14 @@
     }
   },
   "allOf": [
+    {
+      "if": { "required": ["cmake_generator"] },
+      "then": { "properties": { "profile": { "const": "cmake" } } }
+    },
+    {
+      "if": { "required": ["python_compression"] },
+      "then": { "properties": { "profile": { "const": "python" } } }
+    },
     {
       "if": {
         "properties": {

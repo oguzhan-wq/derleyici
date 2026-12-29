@@ -1,4 +1,4 @@
-# Tezgâh 0.7.2
+# Tezgâh 0.7.3
 
 Tezgâh, proje türünü algılayan yerel bir derleme ve paketleme yöneticisidir. Kendi derleyicilerini icat etmez; yerelde kurulu araçları çalıştırır. Proje içeriğini sunucuya yüklemez. Derleme aracı kendi bağımlılıklarını indirmeye çalışabilir.
 
@@ -66,6 +66,8 @@ Ekonomi seçeneği desteklenen araçların eşzamanlı iş sayısını en çok i
 
 İlk derleme, bağımlılıkları indirmesi veya yerel önbelleği doldurması gerektiğinde daha uzun sürebilir. Hız proje, araç zinciri, disk ve önceki derlemelere bağlıdır.
 
-### Yerel C/C++ önbelleği (isteğe bağlı)
+### C/C++: Ninja ve yerel önbellek (isteğe bağlı)
+
+CMake projesinde Ninja istiyorsan `tezgah.json` içine `"cmake_generator": "ninja"` ekle. Bu seçenek kurulu bir Ninja ve derleyici ortamı gerektirir. [CMake ayarı ve çıktı dizinleri](docs/PROFILLER.md).
 
 Mevcut ccache kurulumuyla CMake’in Ninja veya Makefiles üreticisini kullanıyorsan komuta `--compiler-cache ccache` ekleyebilirsin. Önbellek proje klasörünün altında tutulur; Visual Studio üreticisinde bu seçenek yoktur. Windows’ta Ninja kullanan derleyici ortamı ve uygun C/C++ araç zinciri gerekir.

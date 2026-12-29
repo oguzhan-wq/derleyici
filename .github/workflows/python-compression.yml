@@ -1,0 +1,50 @@
+name: Python hizli sikistirma olcumu
+on:
+  workflow_dispatch:
+  push:
+    branches: [deneme/surum-073]
+    paths:
+      - '.github/workflows/python-compression.yml'
+      - 'ci/benchmark_python_compression.py'
+      - 'ci/python_fixture/**'
+      - 'src/profile.rs'
+      - 'src/engine.rs'
+
+permissions:
+  contents: read
+
+jobs:
+  paired-windows:
+    runs-on: windows-2022
+    timeout-minutes: 24
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Prepare native CLI and pinned Python environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --release --bin tezgah
+          python -m venv "$env:RUNNER_TEMP\compression-env"
+          & "$env:RUNNER_TEMP\compression-env\Scripts\python.exe" -m pip install --only-binary=:all: -r ci/python_fixture/requirements.txt
+          & "$env:RUNNER_TEMP\compression-env\Scripts\python.exe" -m pip check
+      - name: Package and run both EXE variants before and after editing source
+        shell: pwsh
+        run: |
+          & "$env:RUNNER_TEMP\compression-env\Scripts\python.exe" -u ci/benchmark_python_compression.py --cli target/release/tezgah.exe --rounds 2 --report python-compression.json
+          if ($LASTEXITCODE) { throw 'Python Windows EXE ölçümü başarısız.' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Tezgah-Python-Sikistirma-Olcumu
+          path: python-compression.json
+          if-no-files-found: error
+          retention-days: 30

@@ -232,7 +232,21 @@ fn invoke_inner(
             command.env("PYI_LOG_LEVEL", "INFO");
         }
     }
-    if matches!(target, Target::Python { .. }) {
+    if let Target::Python { compression, .. } = target {
+        // Scope the option to the selected interpreter's probe and packager.
+        // Never mutate the parent process environment or subsequent jobs.
+        if step.python_probe() || stage_is_python_packaging(step, target) {
+            const LEVEL: &str = "PYINSTALLER_ZLIB_COMPRESSION_LEVEL";
+            match compression {
+                Some(crate::profile::Compression::Fast) => {
+                    command.env(LEVEL, "1");
+                }
+                Some(crate::profile::Compression::Standard) => {
+                    command.env_remove(LEVEL);
+                }
+                None => {}
+            }
+        }
         command.env("PYTHONUTF8", "1");
         if e.shared_zip {
             command.env("PYTHONDONTWRITEBYTECODE", "1");
@@ -396,6 +410,13 @@ fn invoke_inner(
     if !exit.success() {
         let hint = match target {
             Target::Go {..} => "Go 1.18+ ve seçilen dizinde package main ile func main() gerekli. go.mod, bağımlılıklar ve gerekirse tezgah.json içindeki entry yolunu kontrol edin.",
+            Target::CMake { ninja: true, .. } if step.args.first().is_some_and(|a|a=="-S") => {
+                if cfg!(windows) {
+                    "Ninja için CMake yapılandırması başarısız. CMakeLists.txt ve C/C++ derleyicisini kontrol edin. MSVC için Tezgâh’ı Visual Studio x64 geliştirici komut isteminden başlatın veya cmake_generator ayarını kaldırın."
+                } else {
+                    "Ninja için CMake yapılandırması başarısız. CMakeLists.txt, C/C++ derleyicisi ve CC/CXX ortam ayarlarını kontrol edin."
+                }
+            }
             Target::CMake {..} if step.args.first().is_some_and(|a|a=="-S") => {
                 "CMake yapılandırması başarısız. CMakeLists.txt, C/C++ araç zinciri ve üretici ayarını kontrol edin."
             }
@@ -530,15 +551,61 @@ fn build_lock(root: &Path) -> AppResult<File> {
     Ok(f)
 }
 
-// Run outputs are published only into a new directory below the checked cache.
-fn make_job_dir(root: &Path, path: &Path) -> AppResult<()> {
-    let parent = path.parent().ok_or("Çıktı üst dizini eksik.")?;
-    fs::create_dir_all(parent).map_err(|e| format!("Çıktı üst dizini oluşturulamadı: {e}"))?;
-    contained(root, parent)?;
-    if parent.file_name().is_some_and(|n| n == "dist-quick") && contained(root, parent)? != parent {
-        return Err("Hızlı deneme üst dizini doğrudan bir klasör olmalı.".into());
+// Only arm cleanup after an *exclusive* create. The guard lives under the
+// project build lock, through all tool, validation and cancellation paths.
+// Never apply it to Cargo/CMake work trees, Gradle or custom project outputs.
+struct PendingOutput {
+    path: PathBuf,
+    identity: Option<crate::batch::Identity>,
+    reporter: Reporter,
+    published: bool,
+}
+
+impl PendingOutput {
+    fn create(root: &Path, path: &Path, reporter: Reporter) -> AppResult<Self> {
+        let parent = path.parent().ok_or("Çıktı üst dizini eksik.")?;
+        fs::create_dir_all(parent).map_err(|e| format!("Çıktı üst dizini oluşturulamadı: {e}"))?;
+        if contained(root, parent)? != parent {
+            return Err(
+                "Çıktı üst dizini doğrudan bir klasör olmalı; bağlantı kullanmayın.".into(),
+            );
+        }
+        fs::create_dir(path).map_err(|e| format!("Yeni çıktı klasörü oluşturulamadı: {e}"))?;
+        Ok(Self {
+            path: path.to_owned(),
+            identity: crate::batch::directory_identity(path),
+            reporter,
+            published: false,
+        })
     }
-    fs::create_dir(path).map_err(|e| format!("Yeni çıktı klasörü oluşturulamadı: {e}"))
+
+    fn same_directory(&self) -> bool {
+        self.identity.is_some() && crate::batch::directory_identity(&self.path) == self.identity
+    }
+
+    fn publish(mut self) -> AppResult<()> {
+        if self.identity.is_some() && !self.same_directory() {
+            return Err("Çıktı klasörü işlem sırasında değişti; sonuç yayımlanmadı.".into());
+        }
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for PendingOutput {
+    fn drop(&mut self) {
+        if self.published || self.path.try_exists().is_ok_and(|exists| !exists) {
+            return;
+        }
+        // A moved run can leave an unrelated directory at the same name.
+        // Prefer leaving the partial files over touching an unknown owner.
+        if self.same_directory() && fs::remove_dir_all(&self.path).is_ok() {
+            return;
+        }
+        if !thread::panicking() {
+            self.reporter.say("log", "Bu işin çıktı klasörü değişti veya temizlenemedi. İçeriğini tamamlanmış paket olarak kullanmayın.");
+        }
+    }
 }
 
 fn check_batch_cargo_dirs(root: &Path, target: &Path) -> AppResult<()> {
@@ -561,16 +628,6 @@ fn check_batch_cargo_dirs(root: &Path, target: &Path) -> AppResult<()> {
         }
     }
     Ok(())
-}
-
-// Configured-resource failures must not leave a visible partial output.
-struct PythonResourceRun(Option<PathBuf>);
-impl Drop for PythonResourceRun {
-    fn drop(&mut self) {
-        if let Some(dir) = &self.0 {
-            let _ = fs::remove_dir_all(dir);
-        }
-    }
 }
 
 pub fn execute(
@@ -598,11 +655,12 @@ pub fn execute(
     // Lock through output validation: two overlapping builds must not certify each other's files.
     let _guard = build_lock(root)?;
     let mut go_snapshot = None;
-    let mut resource_run = PythonResourceRun(None);
+    let mut pending = None;
     let mut before = std::collections::HashMap::new();
     match &plan.target {
         Target::Go { out, manifest, .. } => {
-            make_job_dir(root, out.parent().ok_or("Go çıktı klasörü bulunamadı.")?)?;
+            let dir = out.parent().ok_or("Go çıktı klasörü bulunamadı.")?;
+            pending = Some(PendingOutput::create(root, dir, r)?);
             go_snapshot = Some(crate::golang::Snapshot::stage(root, manifest, cancel)?);
         }
         Target::Custom(outputs) => {
@@ -646,19 +704,7 @@ pub fn execute(
                     }
                 }
             }
-            if let Target::Python { resources, .. } = &plan.target {
-                if !resources.is_empty() {
-                    let parent = dir.parent().ok_or("Python çıktı üst dizini eksik.")?;
-                    if parent.exists() && contained(root, parent)? != parent {
-                        return Err("Python çıktı üst dizini doğrudan bir klasör olmalı.".into());
-                    }
-                    make_job_dir(root, dir)?;
-                    resource_run.0 = Some(dir.to_owned());
-                }
-            }
-            if resource_run.0.is_none() {
-                make_job_dir(root, dir)?;
-            }
+            pending = Some(PendingOutput::create(root, dir, r)?);
             if let Target::Sea { main, config, .. } = &plan.target {
                 let json = json!({"main":main,"output":out,"disableExperimentalSEAWarning":true});
                 fs::write(config, json.to_string())
@@ -702,7 +748,13 @@ pub fn execute(
     let mut allow_python_reuse = true;
     for step in &plan.steps {
         invoke(root, step, &plan.target, &mut e, cancel, r)?;
-        if let Target::Python { out, resources, .. } = &plan.target {
+        if let Target::Python {
+            out,
+            resources,
+            configured_compression,
+            ..
+        } = &plan.target
+        {
             if step.python_probe() {
                 let environment = e
                     .python_environment
@@ -715,7 +767,7 @@ pub fn execute(
                     r.say("log", "python_data: açıkça seçilen dosyalar bu çalıştırmaya kopyalanacak; Python ara dosyaları yeniden kullanılmayacak.");
                 }
                 allow_python_reuse = !e.python_dynamic_imports && !resources.has_data();
-                crate::profile::verify_python_resources(root, resources)?;
+                crate::profile::verify_python_resources(root, resources, *configured_compression)?;
                 python_resource_snapshot = resources.stage(root, cancel)?;
                 if resources.has_data() {
                     if !workspace.shared() {
@@ -842,6 +894,7 @@ pub fn execute(
         app_dir: Some(app_dir),
         out,
         resources,
+        ..
     } = &plan.target
     {
         let real = contained(root, app_dir)?;
@@ -870,23 +923,35 @@ pub fn execute(
         ..
     } = &plan.target
     {
-        make_job_dir(root, dir)?;
+        pending = Some(PendingOutput::create(root, dir, r)?);
         let mut copies = Vec::with_capacity(outputs.len());
         for file in outputs {
             cancel.checkpoint()?;
             let target = dir.join(file.file_name().ok_or("APK adı eksik.")?);
-            let mut src = File::open(&file).map_err(|e| format!("APK açılamadı: {e}"))?;
-            let mut dst = File::create_new(&target)
+            let src = File::open(&file).map_err(|e| format!("APK açılamadı: {e}"))?;
+            let size = src
+                .metadata()
+                .map_err(|e| format!("APK boyutu okunamadı: {e}"))?
+                .len();
+            let dst = File::create_new(&target)
                 .map_err(|e| format!("APK kopyası oluşturulamadı: {e}"))?;
-            std::io::copy(&mut src, &mut dst).map_err(|e| format!("APK kopyalanamadı: {e}"))?;
-            drop(dst);
+            // Check cancellation during large copies as well as between APKs.
+            if crate::archive::stream(src, dst, size, false, cancel)?.0 != size {
+                return Err("APK kopyalanırken boyutu değişti.".into());
+            }
             validate(&target, false)?;
             copies.push(target);
         }
         outputs = copies;
     }
-    if let Target::Python { resources, out, .. } = &plan.target {
-        crate::profile::verify_python_resources(root, resources)?;
+    if let Target::Python {
+        resources,
+        out,
+        configured_compression,
+        ..
+    } = &plan.target
+    {
+        crate::profile::verify_python_resources(root, resources, *configured_compression)?;
         if let Some(snapshot) = python_resource_snapshot {
             if python_runtime.is_none() {
                 let verifier = plan
@@ -925,7 +990,9 @@ pub fn execute(
         );
     }
     cancel.checkpoint()?;
-    resource_run.0 = None;
+    if let Some(slot) = pending {
+        slot.publish()?;
+    }
     r.timing(
         "verify",
         "Çıktılar doğrulandı",
@@ -1013,6 +1080,7 @@ mod cmake {
         build: &Path,
         bin: Option<&str>,
         run_id: &str,
+        ninja: bool,
         ccache: bool,
         configuration: &str,
     ) -> AppResult<Application> {
@@ -1025,10 +1093,13 @@ mod cmake {
             .max()
             .ok_or(MISSING)?;
         let index = read_model(&reply, &index)?;
+        let generator = index["cmake"]["generator"]["name"]
+            .as_str()
+            .unwrap_or_default();
+        if ninja && generator != "Ninja" {
+            return Err("CMake istenen Ninja üreticisini kullanmadı.".into());
+        }
         if ccache {
-            let generator = index["cmake"]["generator"]["name"]
-                .as_str()
-                .unwrap_or_default();
             if !(generator.starts_with("Ninja")
                 || generator.ends_with("Makefiles")
                 || generator == "NMake Makefiles JOM")
@@ -1105,18 +1176,35 @@ mod cmake {
         }
         let parent = artifact.ancestors().find(|p| p.exists()).ok_or(MISSING)?;
         let real = contained(root, parent)?;
-        if configuration == "Debug" && (!artifact.starts_with(build) || !real.starts_with(build)) {
-            return Err("Hızlı CMake derlemesi için Debug çıktı yolu ayrı derleme dizini içinde olmalı. Projede sabit bir ortak çıktı yolu varsa standart modu kullanın.".into());
-        }
-        if configuration == "Release"
-            && [".tezgah/cmake-debug", ".tezgah/cmake-ccache-debug"]
-                .iter()
-                .any(|p| {
-                    let dir = root.join(p);
-                    artifact.starts_with(&dir) || real.starts_with(&dir)
-                })
-        {
-            return Err("Release hedefi hızlı denemenin çıktı dizinini kullanamaz.".into());
+        // A project can override RUNTIME_OUTPUT_DIRECTORY. Check the requested
+        // path and its nearest existing ancestor before invoking the linker.
+        if !artifact.starts_with(build) || !real.starts_with(build) {
+            if configuration == "Debug" {
+                return Err("Hızlı CMake derlemesi için Debug çıktı yolu ayrı derleme dizini içinde olmalı. Projede sabit bir ortak çıktı yolu varsa standart modu kullanın.".into());
+            }
+            if ninja {
+                return Err("Ninja çıktı yolu kendi derleme dizininde kalmalı. Ortak bir çıktı yolu yerine CMAKE_BINARY_DIR kullanın.".into());
+            }
+            // Legacy Release builds may still publish to a project-specific
+            // folder, but not into any other managed CMake workspace.
+            if [&artifact, &real].into_iter().any(|path| {
+                let Ok(relative) = path.strip_prefix(root) else {
+                    return false;
+                };
+                let mut parts = relative.iter();
+                parts
+                    .next()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(".tezgah"))
+                    && parts.next().is_some_and(|s| {
+                        let name = s.to_string_lossy().to_ascii_lowercase();
+                        name == "cmake" || name.starts_with("cmake-")
+                    })
+            }) {
+                return Err(
+                    "Release hedefi başka bir CMake çalışma alanının çıktı dizinini kullanamaz."
+                        .into(),
+                );
+            }
         }
         Ok(Application {
             name: name.to_string(),
@@ -1142,6 +1230,7 @@ mod cmake {
             run_id,
             build,
             configuration,
+            ninja,
             ccache,
         } = &plan.target
         else {
@@ -1149,7 +1238,7 @@ mod cmake {
         };
         let build = root.join(build);
         let bin = bin.as_deref();
-        let ccache = *ccache;
+        let (ninja, ccache) = (*ninja, *ccache);
         let [configure, compile] = plan.steps.as_slice() else {
             return Err("CMake adımları eksik.".into());
         };
@@ -1168,7 +1257,7 @@ mod cmake {
         }
         let mut evidence = Evidence::default();
         invoke(root, configure, &plan.target, &mut evidence, cancel, r)?;
-        let app = selected(root, &build, bin, run_id, ccache, configuration)?;
+        let app = selected(root, &build, bin, run_id, ninja, ccache, configuration)?;
         let mut step = compile.clone();
         if bin.is_none() {
             step.args.extend(["--target".into(), app.name.clone()]);
@@ -1185,7 +1274,16 @@ mod cmake {
         invoke(root, &step, &plan.target, &mut evidence, cancel, r)?;
         let validation = Instant::now();
         // The build tool can re-run configuration. Never certify a target whose output moved.
-        if selected(root, &build, Some(&app.name), run_id, ccache, configuration)? != app {
+        if selected(
+            root,
+            &build,
+            Some(&app.name),
+            run_id,
+            ninja,
+            ccache,
+            configuration,
+        )? != app
+        {
             return Err("CMake hedefi derleme sırasında değişti. Yeniden deneyin.".into());
         }
         let out = contained(root, &app.artifact)?;

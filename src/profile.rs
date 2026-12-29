@@ -21,6 +21,41 @@ struct Config {
     outputs: Vec<String>,
     python_data: Vec<python_resources::DataSpec>,
     python_hidden_imports: Vec<String>,
+    cmake_generator: Option<String>,
+    #[serde(default, deserialize_with = "python_compression")]
+    python_compression: Option<Compression>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Compression {
+    Standard,
+    Fast,
+}
+
+impl Compression {
+    pub fn parse(value: &str) -> AppResult<Self> {
+        match value {
+            "fast" => Ok(Self::Fast),
+            "standard" => Ok(Self::Standard),
+            _ => Err("standard veya fast seçin.".into()),
+        }
+    }
+}
+
+pub struct PythonOptions {
+    pub reuse_zip: bool,
+    pub compression: Option<Compression>,
+}
+
+// Omission preserves the packager's defaults (including inherited overrides).
+// Reject explicit nulls, numbers, wrong spellings and unrecognized strings.
+fn python_compression<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Compression>, D::Error> {
+    let value = Value::deserialize(d)?;
+    Compression::parse(value.as_str().unwrap_or_default())
+        .map(Some)
+        .map_err(|e| serde::de::Error::custom(format!("python_compression: {e}")))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,12 +100,15 @@ pub enum Target {
         run_id: String,
         build: &'static str,
         configuration: &'static str,
+        ninja: bool,
         ccache: bool,
     },
     Python {
         out: PathBuf,
         app_dir: Option<PathBuf>,
         resources: python_resources::Set,
+        compression: Option<Compression>,
+        configured_compression: Option<Compression>,
     },
     Sea {
         out: PathBuf,
@@ -97,7 +135,7 @@ def add(x):
     h.update(repr(x).encode('utf-8','surrogatepass'))
     h.update(bytes(1))
 add((sys.version,sys.executable,sys.prefix,sys.base_prefix,sys.path))
-add([(k,os.getenv(k)) for k in ('PATH','PYTHONHOME','PYTHONPATH','VIRTUAL_ENV','PYTHONOPTIMIZE','PYTHONHASHSEED','SOURCE_DATE_EPOCH')])
+add([(k,os.getenv(k)) for k in ('PATH','PYTHONHOME','PYTHONPATH','VIRTUAL_ENV','PYTHONOPTIMIZE','PYTHONHASHSEED','SOURCE_DATE_EPOCH','PYINSTALLER_ZLIB_COMPRESSION_LEVEL')])
 # A stable package version is not evidence of unchanged editable source.
 # Also detect external search roots added to sys.path by .pth files.
 def real(p):
@@ -128,6 +166,17 @@ for d in md.distributions():
             dynamic=True
 for pkg in sorted(packages):
     add(pkg)
+if sys.argv[1:] == ['--fast-compression']:
+    # Check the active writers, not a guessed minimum version. Older versions
+    # can accept the environment variable silently but ignore the setting.
+    try:
+        from PyInstaller.archive.writers import CArchiveWriter, ZlibArchiveWriter
+        supported = (CArchiveWriter._COMPRESSION_LEVEL == ZlibArchiveWriter._COMPRESSION_LEVEL == 1)
+    except Exception:
+        supported = False
+    if not supported:
+        raise SystemExit("ERROR: python_compression: Python hızlı sıkıştırma doğrulanamadı. PyInstaller 6.22.3 ile deneyin veya ayarı kaldırın.")
+    add('fast-compression-v1')
 if dynamic:
     print('TEZGAH_DYNAMIC_IMPORTS')
 print('TEZGAH_ENV:'+h.hexdigest())"#;
@@ -152,7 +201,7 @@ impl Step {
         }
     }
     pub fn python_probe(&self) -> bool {
-        self.args.last().is_some_and(|s| s == PYTHON_PROBE)
+        self.args.iter().any(|s| s == PYTHON_PROBE)
     }
     fn new(program: impl Into<PathBuf>, args: &[&str]) -> Self {
         Self {
@@ -228,9 +277,19 @@ fn read_config<T: serde::de::DeserializeOwned>(root: &Path, name: &str) -> AppRe
     let data = fs::read_to_string(path).map_err(|e| e.to_string())?;
     serde_json::from_str(data.trim_start_matches('\u{feff}')).map_err(|e| format!("{name}: {e}"))
 }
-pub fn verify_python_resources(root: &Path, resources: &python_resources::Set) -> AppResult<()> {
-    if !resources.is_empty() {
+pub fn verify_python_resources(
+    root: &Path,
+    resources: &python_resources::Set,
+    configured_compression: Option<Compression>,
+) -> AppResult<()> {
+    if configured_compression.is_some()
+        || !resources.is_empty()
+        || root.join("tezgah.json").exists()
+    {
         let current: Config = read_config(root, "tezgah.json")?;
+        if configured_compression != current.python_compression {
+            return Err("python_compression: ayar değişti. Tekrar derleyin.".into());
+        }
         if current.python_data != resources.source_specs
             || current.python_hidden_imports != resources.imports
         {
@@ -323,7 +382,7 @@ pub fn make(
     jobs: usize,
     ccache: bool,
     mode: Mode,
-    reuse_zip: bool,
+    python: PythonOptions,
     batch: bool,
 ) -> AppResult<Plan> {
     let quick = mode == Mode::Quick;
@@ -339,8 +398,20 @@ pub fn make(
             "python_data/python_hidden_imports yalnızca Python profilinde kullanılabilir.".into(),
         );
     }
-    if reuse_zip && profile != "python" {
+    if profile != "python" && c.python_compression.is_some() {
+        return Err("python_compression yalnızca Python profilinde kullanılabilir.".into());
+    }
+    if python.compression.is_some() && (profile != "python" || quick) {
+        return Err(
+            "--python-compression yalnızca Python profilinin Standart modunda kullanılabilir."
+                .into(),
+        );
+    }
+    if python.reuse_zip && profile != "python" {
         return Err("--reuse-zip yalnızca Python ZIP dosyaları ile kullanılabilir.".into());
+    }
+    if c.cmake_generator.is_some() && profile != "cmake" {
+        return Err("cmake_generator yalnızca CMake profilinde kullanılabilir.".into());
     }
     if ccache && profile != "cmake" {
         return Err("--compiler-cache ccache yalnızca CMake profilinde destekleniyor.".into());
@@ -453,11 +524,30 @@ pub fn make(
                 identifier(name)?;
             }
             let cmake = pick_tool(&["cmake"]);
-            let build_dir = match (quick, ccache) {
-                (false, false) => ".tezgah/cmake",
-                (false, true) => ".tezgah/cmake-ccache",
-                (true, false) => ".tezgah/cmake-debug",
-                (true, true) => ".tezgah/cmake-ccache-debug",
+            let ninja = match c.cmake_generator.as_deref() {
+                None => None,
+                Some("ninja") => {
+                    let exe = tool("ninja").ok_or(
+                        "Ninja PATH üzerinde bulunamadı. Ninja'yı kurun veya cmake_generator ayarını kaldırın.",
+                    )?;
+                    let location = exe
+                        .to_str()
+                        .map(|s| s.replace('\\', "/"))
+                        .filter(|s| !s.contains([';', '\n', '\r']))
+                        .ok_or("Ninja yolu CMake araç ayarına uygun değil.")?;
+                    Some(location)
+                }
+                Some(_) => return Err("cmake_generator için yalnızca ninja destekleniyor.".into()),
+            };
+            let build_dir = match (ninja.is_some(), quick, ccache) {
+                (false, false, false) => ".tezgah/cmake",
+                (false, false, true) => ".tezgah/cmake-ccache",
+                (false, true, false) => ".tezgah/cmake-debug",
+                (false, true, true) => ".tezgah/cmake-ccache-debug",
+                (true, false, false) => ".tezgah/cmake-ninja",
+                (true, false, true) => ".tezgah/cmake-ninja-ccache",
+                (true, true, false) => ".tezgah/cmake-ninja-debug",
+                (true, true, true) => ".tezgah/cmake-ninja-ccache-debug",
             };
             let configuration = if quick { "Debug" } else { "Release" };
             let mut configure = Step::new(
@@ -470,6 +560,13 @@ pub fn make(
                     &format!("-DCMAKE_BUILD_TYPE={configuration}"),
                 ],
             );
+            if let Some(location) = ninja {
+                configure.args.extend([
+                    "-G".to_owned(),
+                    "Ninja".to_owned(),
+                    format!("-DCMAKE_MAKE_PROGRAM:FILEPATH={location}"),
+                ]);
+            }
             if ccache {
                 let exe=tool("ccache").ok_or("ccache PATH üzerinde bulunamadı. Kurulu ccache kullanın veya bu seçeneği kaldırın.")?;
                 let value = exe
@@ -511,6 +608,7 @@ pub fn make(
                     run_id: id,
                     build: build_dir,
                     configuration,
+                    ninja: c.cmake_generator.is_some(),
                     ccache,
                 },
             )
@@ -562,6 +660,14 @@ pub fn make(
             probe
                 .args
                 .extend(["-B", "-c", PYTHON_PROBE].map(str::to_owned));
+            let compression = if quick {
+                None
+            } else {
+                python.compression.or(c.python_compression)
+            };
+            if compression == Some(Compression::Fast) {
+                probe.args.push("--fast-compression".into());
+            }
             steps.push(probe);
             let name = out.file_name().unwrap().to_string_lossy();
             let name = name
@@ -609,15 +715,19 @@ pub fn make(
             resources.append_args(&mut s.args, &src.to_string_lossy())?;
             steps.push(s);
             (
-                if quick {
-                    "Python / PyInstaller • uygulama klasörü"
-                } else {
-                    "Python / PyInstaller • tek dosya"
+                match (quick, compression) {
+                    (true, _) if c.python_compression.is_some() => "Python / PyInstaller • uygulama klasörü • proje sıkıştırma ayarı yalnızca Standart modda geçerlidir",
+                    (true, _) => "Python / PyInstaller • uygulama klasörü",
+                    (false, None) => "Python / PyInstaller • tek dosya",
+                    (false, Some(Compression::Standard)) => "Python / PyInstaller • tek dosya • standart sıkıştırma",
+                    (false, Some(Compression::Fast)) => "Python / PyInstaller • tek dosya • hızlı sıkıştırma (dosya büyüyebilir)",
                 },
                 Target::Python {
                     out,
                     app_dir,
                     resources,
+                    compression,
+                    configured_compression: c.python_compression,
                 },
             )
         }
@@ -820,6 +930,63 @@ with tempfile.TemporaryDirectory() as temp:
     (packages/'example.pth').write_text('../fixture\n')
     site.addsitedir(str(packages))
     assert dynamic(), 'external path from .pth'
+"#;
+    let result = std::process::Command::new(py)
+        .args(["-I", "-S", "-B", "-c", test, PYTHON_PROBE])
+        .env_remove("PYTHONPATH")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn probe_fingerprints_compression_and_detects_unsupported_writers() {
+    let Some(py) = tool("python").or_else(|| tool("python3")) else {
+        return;
+    };
+    // Run the real probe with isolated standard-library-only stubs. No wheel
+    // installation is needed to reproduce a missing or partially capable writer.
+    let test = r#"import contextlib, io, os, sys, types
+if sys.version_info < (3,8):
+    sys.exit(0)
+probe = sys.argv[1]
+key = 'PYINSTALLER_ZLIB_COMPRESSION_LEVEL'
+def run(fast=False):
+    sys.argv = ['-c'] + (['--fast-compression'] if fast else [])
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        exec(probe, {})
+    value = out.getvalue().splitlines()[-1]
+    assert value.startswith('TEZGAH_ENV:')
+    return value
+os.environ.pop(key, None)
+original = run()
+os.environ[key] = '9'
+assert run() != original and os.environ[key] == '9'
+os.environ[key] = '1'
+inherited = run()
+assert inherited != original
+writers = types.ModuleType('PyInstaller.archive.writers')
+sys.modules[writers.__name__] = writers
+for pkg, pyz in [(None, None), (9, 6), (1, 6), (9, 1)]:
+    writers.CArchiveWriter = types.SimpleNamespace(_COMPRESSION_LEVEL=pkg)
+    writers.ZlibArchiveWriter = types.SimpleNamespace(_COMPRESSION_LEVEL=pyz)
+    try:
+        run(True)
+    except SystemExit as err:
+        assert 'python_compression' in str(err)
+    else:
+        raise AssertionError('unsupported compression was silently accepted')
+    assert run() == inherited
+writers.CArchiveWriter._COMPRESSION_LEVEL = 1
+writers.ZlibArchiveWriter._COMPRESSION_LEVEL = 1
+active = run(True)
+assert active != inherited and active == run(True)
 "#;
     let result = std::process::Command::new(py)
         .args(["-I", "-S", "-B", "-c", test, PYTHON_PROBE])
