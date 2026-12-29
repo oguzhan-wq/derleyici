@@ -67,7 +67,9 @@ fn doctor(r: Reporter) {
         "tool",
         "PATH üzerindeki araçlar (sürüm ve eklenti denetimi derlemede yapılır):",
     );
-    for name in ["cargo", "python", "python3", "py", "node", "java"] {
+    for name in [
+        "cargo", "python", "python3", "py", "node", "java", "cmake", "cl", "clang++", "g++",
+    ] {
         r.say(
             "tool",
             format!(
@@ -81,8 +83,14 @@ fn doctor(r: Reporter) {
     }
     r.say(
         "tool",
-        "Python: PyInstaller • Node: 25.5+ • Android: JDK + SDK + proje Gradle Wrapper",
+        "Python: PyInstaller • Node: 25.5+ • Android: JDK + SDK + proje Gradle Wrapper • C/C++: CMake 3.15+ ve uygun derleyici (Visual Studio PATH dışında olabilir)",
     );
+}
+
+// Keep headroom for interactive desktop work. Let users opt in to more
+// parallelism without changing machine-wide configuration.
+fn default_jobs(cores: usize) -> usize {
+    (cores / 2).clamp(1, 4)
 }
 
 fn run(r: Reporter, args: Vec<String>) -> AppResult<()> {
@@ -99,7 +107,7 @@ fn run(r: Reporter, args: Vec<String>) -> AppResult<()> {
             return Ok(());
         }
         "--help" | "-h" => {
-            r.say("log","tezgah doctor [--json]\ntezgah plan --project <klasör|zip> [--profile auto|python|rust|node|android|custom] [--json]\ntezgah build --project <klasör|zip> --trusted [--profile ...] [--json]\nYalnızca güvendiğiniz projeleri derleyin. Derleme, kod çalıştırabilir ve araçlar bağımlılık indirebilir.");
+            r.say("log","tezgah doctor [--json]\ntezgah plan --project <klasör|zip> [--profile auto|python|rust|node|cmake|android|custom] [--jobs 1..64] [--json]\ntezgah build --project <klasör|zip> --trusted [--profile ...] [--jobs 1..64] [--json]\n--jobs: Cargo, CMake ve Gradle için eşzamanlı iş sayısı. Varsayılan: kullanılabilir işlemcilerin yarısı (1–4).\nYalnızca güvendiğiniz projeleri derleyin. Derleme, kod çalıştırabilir ve araçlar bağımlılık indirebilir.");
             return Ok(());
         }
         _ => return Err("Geçersiz komut. Yardım: tezgah --help".into()),
@@ -107,12 +115,20 @@ fn run(r: Reporter, args: Vec<String>) -> AppResult<()> {
     let mut path = None;
     let mut profile = "auto";
     let mut trusted = false;
+    let mut jobs = default_jobs(std::thread::available_parallelism().map_or(1, usize::from));
     let mut it = args.iter().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--profile" => profile = it.next().ok_or("Profil eksik.")?,
             "--project" => path = Some(Path::new(it.next().ok_or("Proje yolu eksik.")?)),
             "--trusted" => trusted = true,
+            "--jobs" => {
+                jobs = it
+                    .next()
+                    .and_then(|arg| arg.parse::<usize>().ok())
+                    .filter(|n| (1..=64).contains(n))
+                    .ok_or("--jobs değeri 1 ile 64 arasında bir tam sayı olmalı.")?;
+            }
             "--json" => {}
             _ => return Err(format!("Bilinmeyen seçenek: {arg}")),
         }
@@ -128,14 +144,28 @@ fn run(r: Reporter, args: Vec<String>) -> AppResult<()> {
         );
     }
     let root = native_path(archive::resolve_project(input)?);
-    let plan = profile::make(&root, profile)?;
+    let plan = profile::make(&root, profile, jobs)?;
     r.say("plan", format!("Kaynak: {}", root.display()));
     r.say("plan", format!("Profil: {}", plan.label));
+    if matches!(
+        plan.target,
+        profile::Target::Cargo | profile::Target::CMake { .. } | profile::Target::Android { .. }
+    ) {
+        r.say("plan", format!("Eşzamanlı iş sınırı: {jobs}"));
+    }
+    #[cfg(windows)]
+    r.say(
+        "plan",
+        "Derleme işlemi Windows’ta normalin altında öncelikle başlatılır.",
+    );
     for step in &plan.steps {
         r.say(
             "plan",
             format!("  {} {:?}", step.program.display(), step.args),
         );
+    }
+    if let profile::Target::CMake { bin: None, .. } = &plan.target {
+        r.say("plan", "CMake File API ile tek uygulama hedefi seçilir. Birden fazla hedef varsa tezgah.json içine bin ekleyin.");
     }
     if action == "build" {
         let outputs = engine::execute(&root, &plan, r)?;
@@ -153,5 +183,17 @@ fn main() {
     if let Err(e) = run(r, args) {
         r.say("error", format!("HATA: {e}"));
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_jobs;
+    #[test]
+    fn parallelism_leaves_headroom_and_limits_defaults() {
+        assert_eq!(
+            [0, 1, 2, 3, 4, 7, 8, 128].map(default_jobs),
+            [1, 1, 1, 1, 2, 3, 4, 4]
+        );
     }
 }

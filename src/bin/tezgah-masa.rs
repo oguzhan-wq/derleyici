@@ -21,7 +21,81 @@ mod runner {
         thread,
     };
 
-    pub const PROFILES: [&str; 6] = ["auto", "rust", "python", "node", "android", "custom"];
+    // The index is the requested worker count. Zero keeps the CLI's
+    // adaptive default; this is parallelism, not an OS CPU percentage cap.
+    pub const WORKERS: [&str; 3] = ["Otomatik", "1 işçi (en az)", "2 işçi"];
+    pub const PROFILES: [(&str, &str); 7] = [
+        ("auto", "Otomatik algıla"),
+        ("rust", "Rust  /  Cargo"),
+        ("python", "Python  /  PyInstaller"),
+        ("node", "Node.js  /  SEA"),
+        ("android", "Android  /  APK"),
+        ("cmake", "C ve C++  /  CMake"),
+        ("custom", "Özel  /  tezgah.json"),
+    ];
+
+    // A dropped manifest selects the *project*, never an executable or an
+    // arbitrary source file's parent. Show this exact root before consent.
+    const MANIFESTS: &[&str] = &[
+        "tezgah.json",
+        "Cargo.toml",
+        "pyproject.toml",
+        "package.json",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "gradlew.bat",
+        "gradlew",
+        "CMakeLists.txt",
+    ];
+    fn unsafe_display(s: &str) -> bool {
+        s.chars().any(|c| {
+            c.is_control()
+                || matches!(c,
+            '"' | '\u{061c}' | '\u{200e}' | '\u{200f}' |
+            '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    }
+    fn local_path(path: &Path) -> bool {
+        let Some(s) = path.to_str() else { return false };
+        path.is_absolute()
+            && !unsafe_display(s)
+            && ![r"\\", "//", r"\/", r"/\"].iter().any(|p| s.starts_with(p))
+    }
+    pub fn source(raw: &str) -> Result<PathBuf, String> {
+        let value = raw.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(value);
+        if value.is_empty() {
+            return Err("Önce bir proje klasörü, proje dosyası veya ZIP seçin.".into());
+        }
+        let path = Path::new(value);
+        if value.encode_utf16().count() > 32767 || !local_path(path) {
+            return Err("Tek bir yerel tam yol girin. Örnek: C:\\Projeler\\Ödev".into());
+        }
+        let meta = path
+            .metadata()
+            .map_err(|_| "Kaynak bulunamadı veya okunamadı. Yolu ve dosya erişimini denetleyin.")?;
+        if meta.is_dir()
+            || (meta.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("zip")))
+        {
+            return Ok(path.to_owned());
+        }
+        if meta.is_file()
+            && path
+                .file_name()
+                .is_some_and(|n| MANIFESTS.iter().any(|m| n.eq_ignore_ascii_case(m)))
+        {
+            if let Some(root) = path.parent() {
+                return Ok(root.to_owned());
+            }
+        }
+        Err("Bu dosya doğrudan alınamıyor. Kodun bulunduğu proje klasörünü, proje tanım dosyasını veya ZIP arşivini seçin.".into())
+    }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Job {
         Plan,
@@ -30,16 +104,17 @@ mod runner {
     }
     pub enum Event {
         Output(String),
-        Done(Result<(), String>),
+        Done(Result<Vec<PathBuf>, String>),
     }
     pub fn arguments(
         job: Job,
         path: &Path,
         profile: usize,
+        workers: usize,
         trust: bool,
     ) -> Result<Vec<OsString>, String> {
         if job == Job::Doctor {
-            return Ok(vec!["doctor".into()]);
+            return Ok(vec!["doctor".into(), "--json".into()]);
         }
         if job == Job::Build && !trust {
             return Err("Derleme için proje onayı gerekli.".into());
@@ -47,7 +122,7 @@ mod runner {
         if path.as_os_str().is_empty() {
             return Err("Önce kaynak seçin.".into());
         }
-        let p = *PROFILES.get(profile).ok_or("Geçersiz profil.")?;
+        let (p, _) = *PROFILES.get(profile).ok_or("Geçersiz profil.")?;
         let mut a: Vec<OsString> = vec![
             if job == Job::Build { "build" } else { "plan" }.into(),
             "--project".into(),
@@ -58,31 +133,145 @@ mod runner {
         if job == Job::Build {
             a.push("--trusted".into())
         }
+        if workers >= WORKERS.len() {
+            return Err("Geçersiz işçi sayısı.".into());
+        }
+        if workers > 0 {
+            a.push("--jobs".into());
+            a.push(workers.to_string().into());
+        }
+        a.push("--json".into());
         Ok(a)
     }
-    fn stream(input: impl Read, tx: SyncSender<Event>) -> std::io::Result<()> {
-        let mut reader = BufReader::new(input);
-        // Bound each chunk even for a tool writing a very long unbroken line.
-        let mut bytes = Vec::with_capacity(1024);
-        loop {
-            bytes.clear();
-            if std::io::Read::by_ref(&mut reader)
-                .take(32 * 1024)
-                .read_until(b'\n', &mut bytes)?
-                == 0
-            {
-                return Ok(());
+    #[derive(serde::Deserialize)]
+    struct Record {
+        kind: String,
+        message: String,
+        #[serde(default)]
+        outputs: Vec<PathBuf>,
+    }
+
+    #[derive(Default)]
+    struct Summary {
+        outputs: Option<Vec<PathBuf>>,
+        error: Option<String>,
+    }
+
+    impl Summary {
+        fn record(&mut self, row: Record) -> String {
+            match row.kind.as_str() {
+                "result" => {
+                    if self.outputs.is_some()
+                        || row.outputs.is_empty()
+                        || row.outputs.iter().any(|path| !local_path(path))
+                    {
+                        self.error = Some(
+                            "Geçerli bir yerel çıktı listesi alınamadı. Günlüğü denetleyin.".into(),
+                        );
+                        return "Çıktı listesi doğrulanamadı.".into();
+                    }
+                    let mut line = row.message;
+                    for output in &row.outputs {
+                        line.push_str(&format!("\nÇıktı: {}", output.display()));
+                    }
+                    self.outputs = Some(row.outputs);
+                    line
+                }
+                "error" => {
+                    let m = row.message;
+                    let tip = if m.contains("Birden fazla proje") {
+                        "Hedef profilini elle seçin, ardından Ctrl+P ile planı inceleyin."
+                    } else if m.contains("PATH") || m.contains("bulunamadı") {
+                        "Kaynağı ve «Araçları denetle» listesini kontrol edin."
+                    } else {
+                        "Ayrıntı için yukarıdaki ilk hataya bakın."
+                    };
+                    self.error = Some(tip.into());
+                    m
+                }
+                _ => row.message,
             }
-            let s = String::from_utf8_lossy(&bytes)
-                .trim_end_matches(['\r', '\n'])
-                .replace('\0', "�")
-                .replace('\r', "\r\n");
-            if tx.send(Event::Output(s)).is_err() {
-                return Ok(());
+        }
+        fn finish(
+            self,
+            success: bool,
+            build: bool,
+            status: impl std::fmt::Display,
+        ) -> Result<Vec<PathBuf>, String> {
+            if let Some(error) = self.error {
+                return Err(error);
+            }
+            if !success {
+                return Err(format!("İşlem başarısız ({status}). Ayrıntılar yukarıda."));
+            }
+            if build {
+                self.outputs.ok_or_else(|| {
+                    "Çıktı doğrulanamadı. tezgah.exe ile masaüstü sürümü aynı olmalı.".into()
+                })
+            } else {
+                Ok(Vec::new())
             }
         }
     }
-    pub fn execute(exe: PathBuf, args: Vec<OsString>, tx: SyncSender<Event>) -> Result<(), String> {
+
+    // Bound both raw input and the queued UI update. Never parse a truncated
+    // suffix as a new record. The CLI escapes build-tool text inside 'log'.
+    const MAX_RECORD: u64 = 8 * 1024 * 1024;
+    const MAX_UPDATE: usize = 32768;
+    fn stream(input: impl Read, tx: SyncSender<Event>, json: bool) -> std::io::Result<Summary> {
+        let mut report = Summary::default();
+        let mut reader = BufReader::new(input);
+        let mut bytes = Vec::with_capacity(1024);
+        let mut skip = false;
+        loop {
+            bytes.clear();
+            let n = Read::by_ref(&mut reader)
+                .take(MAX_RECORD)
+                .read_until(b'\n', &mut bytes)?;
+            if n == 0 {
+                return Ok(report);
+            }
+            let oversized = n as u64 == MAX_RECORD && !bytes.ends_with(b"\n");
+            if skip {
+                skip = oversized;
+                continue;
+            }
+            skip = oversized;
+            let mut line = if oversized {
+                "Çok uzun günlük satırı atlandı.".to_string()
+            } else if let Some(row) = json
+                .then(|| serde_json::from_slice::<Record>(&bytes).ok())
+                .flatten()
+            {
+                report.record(row)
+            } else {
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+            if line.len() > MAX_UPDATE {
+                let mut end = MAX_UPDATE;
+                while !line.is_char_boundary(end) {
+                    end -= 1;
+                }
+                line.truncate(end);
+                line.push_str("… [satır kısaltıldı]");
+            }
+            let line = line
+                .trim_end_matches(['\r', '\n'])
+                .replace('\0', "�")
+                .replace("\r\n", "\n")
+                .replace('\r', "\n")
+                .replace('\n', "\r\n");
+            if tx.send(Event::Output(line)).is_err() {
+                return Ok(report);
+            }
+        }
+    }
+    pub fn execute(
+        exe: PathBuf,
+        args: Vec<OsString>,
+        tx: SyncSender<Event>,
+    ) -> Result<Vec<PathBuf>, String> {
+        let build = args.first().is_some_and(|a| a == "build");
         let mut cmd = Command::new(&exe);
         cmd.args(args)
             .stdout(Stdio::piped())
@@ -99,17 +288,109 @@ mod runner {
         let stdout = c.stdout.take().ok_or("Standart çıktı yok.")?;
         let stderr = c.stderr.take().ok_or("Hata çıkışı yok.")?;
         let tx2 = tx.clone();
-        let bg = thread::spawn(move || stream(stderr, tx2));
-        let out = stream(stdout, tx);
+        let bg = thread::spawn(move || stream(stderr, tx2, false));
+        let out = stream(stdout, tx, true);
         let status = c.wait().map_err(|e| format!("İşlem beklenemedi: {e}"))?;
         let err = bg
             .join()
             .map_err(|_| "Günlük okuma iş parçacığı sonlandı.")?;
-        out.and(err).map_err(|e| format!("Günlük okunamadı: {e}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("İşlem başarısız ({status}). Ayrıntılar yukarıda."))
+        let report = out.map_err(|e| format!("Günlük okunamadı: {e}"))?;
+        err.map_err(|e| format!("Hata günlüğü okunamadı: {e}"))?;
+        report.finish(status.success(), build, status)
+    }
+
+    #[cfg(test)]
+    mod protocol {
+        use super::*;
+        use serde_json::json;
+        use std::sync::mpsc::sync_channel;
+
+        fn parse(records: &str, json: bool) -> (Summary, Vec<String>) {
+            let (tx, rx) = sync_channel(16);
+            let summary = stream(records.as_bytes(), tx, json).unwrap();
+            let lines = rx
+                .into_iter()
+                .map(|event| match event {
+                    Event::Output(s) => s,
+                    _ => panic!("unexpected event"),
+                })
+                .collect();
+            (summary, lines)
+        }
+
+        fn example() -> (String, Vec<PathBuf>) {
+            let dir = std::env::temp_dir();
+            let paths = vec![dir.join("ödev & not.exe"), dir.join("İkinci.apk")];
+            let record =
+                json!({"kind":"result", "message":"Hazır", "outputs":paths, "elapsed_ms":28})
+                    .to_string();
+            (record, paths)
+        }
+
+        #[test]
+        fn successful_exit_and_structured_result_are_both_required() {
+            let (record, paths) = example();
+            let (ok, lines) = parse(&record, true);
+            assert_eq!(ok.finish(true, true, 0).unwrap(), paths);
+            assert!(lines[0].contains("\r\nÇıktı: "));
+            assert!(lines[0].contains("ödev & not.exe"));
+            assert!(parse(&record, true).0.finish(false, true, 1).is_err());
+            assert!(parse("", true).0.finish(true, true, 0).is_err());
+            assert!(parse("", true).0.finish(true, false, 0).unwrap().is_empty());
+            assert!(parse(&format!("{record}\n{record}\n"), true)
+                .0
+                .finish(true, true, 0)
+                .is_err());
+        }
+
+        #[test]
+        fn stderr_and_nested_project_logs_cannot_offer_artifacts() {
+            let (record, _) = example();
+            let fake = json!({"kind":"log", "message":record}).to_string();
+            for (line, structured) in [(&record, false), (&fake, true)] {
+                let (summary, lines) = parse(line, structured);
+                assert_eq!(lines, vec![record.clone()]);
+                assert!(summary.finish(true, true, 0).is_err());
+            }
+        }
+
+        #[test]
+        fn paths_and_errors_must_not_be_silently_accepted() {
+            for p in [
+                "abc.exe",
+                r"\\share\file.exe",
+                r"\\?\C:\a.exe",
+                "//srv/share.exe",
+                "a\nb",
+            ] {
+                let row = json!({"kind":"result","message":"tamam","outputs":[p]}).to_string();
+                assert!(parse(&row, true).0.finish(true, true, 0).is_err());
+            }
+            let row = json!({"kind":"error","message":"Birden fazla proje bulundu"}).to_string();
+            let (error, logs) = parse(&row, true);
+            assert_eq!(logs, vec!["Birden fazla proje bulundu"]);
+            assert!(error.finish(false, true, 1).unwrap_err().contains("Ctrl+P"));
+        }
+
+        #[test]
+        fn very_long_lines_have_bounded_ui_cost_and_no_trusted_suffix() {
+            let (record, _) = example();
+            let row = format!(
+                "{}{record}\n{}",
+                "x".repeat(MAX_RECORD as usize),
+                "ğ".repeat(MAX_UPDATE)
+            );
+            let (summary, lines) = parse(&row, true);
+            assert!(summary.finish(true, true, 0).is_err());
+            assert_eq!(lines.len(), 2);
+            assert!(lines[0].contains("atlandı"));
+            assert!(lines[1].len() < MAX_UPDATE + 64);
+        }
+
+        #[test]
+        fn win32_edit_line_endings_and_nuls_are_normalized() {
+            let row = json!({"kind":"log","message":"a\nb\r\nc\rd\0e"}).to_string();
+            assert_eq!(parse(&row, true).1, vec!["a\r\nb\r\nc\r\nd�e"]);
         }
     }
 }
@@ -122,6 +403,7 @@ mod gui {
         cell::{Cell, RefCell},
         ffi::c_void,
         mem::zeroed,
+        path::{Path, PathBuf},
         ptr::{null, null_mut},
         sync::mpsc::{self, Receiver, TryRecvError},
         thread,
@@ -253,6 +535,24 @@ mod gui {
         fn GetWindowTextLengthW(h: H) -> i32;
         fn GetWindowTextW(h: H, b: *mut u16, n: i32) -> i32;
         fn SetFocus(h: H) -> H;
+        fn GetFocus() -> H;
+        fn GetKeyState(key: i32) -> i16;
+        fn OpenClipboard(h: H) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(kind: u32) -> H;
+        fn CreatePopupMenu() -> H;
+        fn DestroyMenu(menu: H) -> i32;
+        fn AppendMenuW(menu: H, flags: u32, id: usize, text: P) -> i32;
+        fn GetWindowRect(h: H, r: *mut Rect) -> i32;
+        fn TrackPopupMenu(
+            menu: H,
+            flags: u32,
+            x: i32,
+            y: i32,
+            reserved: i32,
+            h: H,
+            r: *const Rect,
+        ) -> u32;
         fn EnableWindow(h: H, v: i32) -> i32;
         fn SetTimer(h: H, id: usize, t: u32, cb: H) -> usize;
         fn KillTimer(h: H, id: usize) -> i32;
@@ -300,12 +600,17 @@ mod gui {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(s: P) -> H;
+        fn GlobalSize(handle: H) -> usize;
+        fn GlobalLock(handle: H) -> *const u16;
+        fn GlobalUnlock(handle: H) -> i32;
     }
     #[link(name = "shell32")]
     extern "system" {
         fn DragAcceptFiles(h: H, enabled: i32);
         fn DragQueryFileW(h: H, i: u32, p: *mut u16, len: u32) -> u32;
         fn DragFinish(h: H);
+        fn SHParseDisplayName(path: P, ctx: H, id: *mut H, attr: u32, out: *mut u32) -> i32;
+        fn SHOpenFolderAndSelectItems(folder: H, n: u32, items: *const H, flags: u32) -> i32;
         fn SHBrowseForFolderW(info: *mut Browse) -> H;
         fn SHGetPathFromIDListW(item: H, out: *mut u16) -> i32;
     }
@@ -328,6 +633,14 @@ mod gui {
     const BUILD: i32 = 106;
     const DOCTOR: i32 = 107;
     const LOG: i32 = 108;
+    const PASTE: i32 = 109;
+    const REVEAL: i32 = 110;
+    const SOURCE_LABEL: i32 = 111;
+    const PROFILE_LABEL: i32 = 112;
+    const LOG_LABEL: i32 = 113;
+    const STATUS_LABEL: i32 = 114;
+    const JOBS_LABEL: i32 = 115;
+    const JOBS: i32 = 116;
     const INK: u32 = 0x292821;
     const MUTED: u32 = 0x696960;
     const TEAL: u32 = 0x655007;
@@ -337,7 +650,9 @@ mod gui {
     const COPPER: u32 = 0x286ecb;
     const INVERSE: u32 = 0xeef6ee;
     const DARK: u32 = 0x282620;
-    const BUTTONS: [i32; 7] = [PATH, DIR, ARCHIVE, PROFILE, PLAN, BUILD, DOCTOR];
+    const BUTTONS: [i32; 9] = [
+        PATH, PASTE, DIR, ARCHIVE, PROFILE, JOBS, PLAN, BUILD, DOCTOR,
+    ];
     struct Running {
         channel: Receiver<Event>,
         start: Instant,
@@ -351,7 +666,7 @@ mod gui {
     static BRUSH:Cell<[H;3]>=const{Cell::new([0;3])};
     static TASK:RefCell<Option<Running>>=const{RefCell::new(None)};
     static BUSY:Cell<bool>=const{Cell::new(false)};
-    static STATUS:RefCell<String>=RefCell::new("Hazır".to_string());
+    static OUTPUTS:RefCell<Vec<PathBuf>>=const{RefCell::new(Vec::new())};
     static FAILURE:Cell<bool>=const{Cell::new(false)};
     }
     fn wide(s: &str) -> Vec<u16> {
@@ -402,17 +717,47 @@ mod gui {
         }
         child
     }
+    unsafe fn label(h: H, id: i32, s: &str, style: u32, k: usize) {
+        let child = CreateWindowExW(
+            0,
+            wide("STATIC").as_ptr(),
+            wide(s).as_ptr(),
+            0x5000_0000 | 0x200 | 0x4000 | style,
+            0,
+            0,
+            1,
+            1,
+            h,
+            id as H,
+            GetModuleHandleW(null()),
+            null_mut(),
+        );
+        SendMessageW(child, 0x30, font(k) as usize, 0);
+    }
     unsafe fn popup(h: H, msg: &str) {
         MessageBoxW(h, wide(msg).as_ptr(), wide("Tezgâh").as_ptr(), 0x30);
     }
     unsafe fn status(h: H, msg: String, bad: bool) {
-        STATUS.with(|s| *s.borrow_mut() = msg);
         FAILURE.with(|x| x.set(bad));
-        let mut r = Rect::default();
-        GetClientRect(h, &mut r);
-        r.t = dp(240);
-        r.b = dp(292);
-        InvalidateRect(h, &r, 0);
+        set(GetDlgItem(h, STATUS_LABEL), &msg);
+    }
+    unsafe fn update_actions(h: H) {
+        let ready = !busy() && !get(GetDlgItem(h, PATH)).trim().is_empty();
+        for id in [PLAN, BUILD] {
+            EnableWindow(GetDlgItem(h, id), ready as i32);
+        }
+        let count = OUTPUTS.with(|paths| paths.borrow().len());
+        let button = GetDlgItem(h, REVEAL);
+        EnableWindow(button, (!busy() && count > 0) as i32);
+        if count > 1 {
+            set(button, &format!("Çıktılar ({count})…"));
+        } else {
+            set(button, "Çıktıyı göster");
+        }
+    }
+    unsafe fn clear_outputs(h: H) {
+        OUTPUTS.with(|paths| paths.borrow_mut().clear());
+        update_actions(h);
     }
     unsafe fn log(h: H, msg: &str) {
         let e = GetDlgItem(h, LOG);
@@ -430,33 +775,140 @@ mod gui {
         if busy() {
             return;
         }
+        let path = match source(value) {
+            Ok(path) => path,
+            Err(e) => {
+                popup(h, &e);
+                return;
+            }
+        };
+        let path = path.to_string_lossy();
         let e = GetDlgItem(h, PATH);
-        set(e, value);
-        SendMessageW(e, 0xb1, value.encode_utf16().count(), -1);
+        set(e, &path);
+        SendMessageW(e, 0xb1, path.encode_utf16().count(), -1);
+        SendMessageW(e, 0xb7, 0, 0);
         status(h, "Kaynak seçildi".into(), false);
         SetFocus(GetDlgItem(h, PLAN));
     }
+
+    // CF_HDROP from the clipboard is borrowed. Only WM_DROPFILES transfers
+    // ownership of the handle and requires DragFinish.
+    unsafe fn dropped_path(drop: H) -> Result<String, &'static str> {
+        if DragQueryFileW(drop, u32::MAX, null_mut(), 0) != 1 {
+            return Err("Tek bir klasör, proje dosyası veya ZIP seçin.");
+        }
+        let sz = DragQueryFileW(drop, 0, null_mut(), 0);
+        if !(1..=32767).contains(&sz) {
+            return Err("Dosya yolu okunamadı veya çok uzun.");
+        }
+        let mut b = vec![0u16; sz as usize + 1];
+        if DragQueryFileW(drop, 0, b.as_mut_ptr(), sz + 1) != sz {
+            return Err("Dosya yolu okunamadı.");
+        }
+        String::from_utf16(&b[..sz as usize]).map_err(|_| "Dosya adındaki karakterler okunamadı.")
+    }
     unsafe fn on_drop(h: H, drop: H) {
-        let count = DragQueryFileW(drop, 0xffffffff, null_mut(), 0);
-        let path = if count == 1 {
-            let sz = DragQueryFileW(drop, 0, null_mut(), 0);
-            let mut b = vec![0u16; sz as usize + 1];
-            let n = DragQueryFileW(drop, 0, b.as_mut_ptr(), sz + 1);
-            String::from_utf16_lossy(&b[..n as usize])
-        } else {
-            String::new()
-        };
+        let path = dropped_path(drop);
         DragFinish(drop);
         if busy() {
             popup(h, "İşlem bitene kadar kaynak değiştirilemez.");
             return;
         }
-        if path.is_empty() {
-            popup(h, "Tek bir proje klasörü veya ZIP dosyası bırakın.");
+        match path {
+            Ok(p) => display_path(h, &p),
+            Err(e) => popup(h, e),
+        }
+    }
+    unsafe fn clipboard_path() -> Result<String, &'static str> {
+        let files = GetClipboardData(15); // CF_HDROP
+        if files != 0 {
+            return dropped_path(files);
+        }
+        let txt = GetClipboardData(13); // CF_UNICODETEXT
+        if txt == 0 {
+            return Err("Panoya bir klasör, proje dosyası, ZIP veya tam yol kopyalayın.");
+        }
+        let len = (GlobalSize(txt) / 2).min(32770);
+        let p = GlobalLock(txt);
+        if p.is_null() {
+            return Err("Pano okunamadı. Yeniden deneyin.");
+        }
+        let units = std::slice::from_raw_parts(p, len);
+        let result = units
+            .iter()
+            .position(|u| *u == 0)
+            .and_then(|n| String::from_utf16(&units[..n]).ok());
+        GlobalUnlock(txt);
+        result.ok_or("Panodaki yol çok uzun veya okunamadı.")
+    }
+    unsafe fn paste(h: H) {
+        if OpenClipboard(h) == 0 {
+            popup(h, "Pano kullanımda. Kısa süre sonra yeniden deneyin.");
             return;
         }
-        display_path(h, &path);
+        let value = clipboard_path();
+        CloseClipboard();
+        match value {
+            Ok(p) => display_path(h, &p),
+            Err(e) => popup(h, e),
+        }
     }
+
+    // Ask Explorer to select a filesystem item by PIDL. Never run the built
+    // file, pass its name as a command, or trust a path extracted from a log.
+    unsafe fn reveal(h: H) {
+        let items = OUTPUTS.with(|files| files.borrow().clone());
+        if busy() || items.is_empty() {
+            return;
+        }
+        let path = if items.len() == 1 {
+            &items[0]
+        } else {
+            let menu = CreatePopupMenu();
+            if menu == 0 {
+                popup(h, "Çıktı listesi açılamadı. Yollar işlem günlüğünde.");
+                return;
+            }
+            for (i, item) in items.iter().enumerate() {
+                let name = item.display().to_string().replace('&', "&&");
+                AppendMenuW(menu, 0, i + 1, wide(&name).as_ptr());
+            }
+            let mut r = Rect::default();
+            GetWindowRect(GetDlgItem(h, REVEAL), &mut r);
+            let choice = TrackPopupMenu(menu, 0x012a, r.r, r.t, 0, h, null());
+            DestroyMenu(menu);
+            if choice == 0 || choice as usize > items.len() {
+                return;
+            }
+            &items[choice as usize - 1]
+        };
+        if !path.is_file() {
+            popup(
+                h,
+                &format!("Çıktı taşınmış veya silinmiş:\n{}", path.display()),
+            );
+            return;
+        }
+        let mut item = 0;
+        let parse = SHParseDisplayName(
+            wide(&path.to_string_lossy()).as_ptr(),
+            0,
+            &mut item,
+            0,
+            null_mut(),
+        );
+        let opened = parse >= 0 && item != 0 && SHOpenFolderAndSelectItems(item, 0, null(), 0) >= 0;
+        if item != 0 {
+            CoTaskMemFree(item);
+        }
+        if !opened {
+            popup(
+                h,
+                &format!("Dosya Gezgini açılamadı. Çıktı yolu:\n{}", path.display()),
+            );
+        }
+    }
+
     unsafe fn folder(h: H) {
         let mut buf = [0u16; 260];
         let mut display = [0u16; 260];
@@ -489,8 +941,12 @@ mod gui {
     }
     unsafe fn archive(h: H) {
         let mut buf = vec![0u16; 32768];
-        let filter = wide("ZIP dosyaları (*.zip)\0*.zip\0");
-        let title = wide("Kaynak arşivi seçin");
+        let filter = wide(concat!(
+            "Proje dosyaları ve ZIP\0*.zip;tezgah.json;Cargo.toml;pyproject.toml;",
+            "package.json;settings.gradle;settings.gradle.kts;gradlew;gradlew.bat;CMakeLists.txt\0",
+            "ZIP dosyaları (*.zip)\0*.zip\0"
+        ));
+        let title = wide("Proje dosyası veya ZIP seçin");
         let mut of: Open = zeroed();
         of.size = std::mem::size_of::<Open>() as u32;
         of.owner = h;
@@ -514,15 +970,35 @@ mod gui {
             return;
         }
         let raw = get(GetDlgItem(h, PATH));
-        let selected = raw.trim().trim_matches('"');
-        if job != Job::Doctor && selected.is_empty() {
-            popup(h, "Önce bir klasör veya ZIP seçin.");
-            SetFocus(GetDlgItem(h, PATH));
-            return;
-        }
+        let selected = if job == Job::Doctor {
+            PathBuf::new()
+        } else {
+            match source(&raw) {
+                Ok(path) => {
+                    if path != Path::new(&raw) {
+                        set(GetDlgItem(h, PATH), &path.to_string_lossy());
+                    }
+                    path
+                }
+                Err(error) => {
+                    popup(h, &error);
+                    SetFocus(GetDlgItem(h, PATH));
+                    return;
+                }
+            }
+        };
         let profile = SendMessageW(GetDlgItem(h, PROFILE), 0x147, 0, 0) as usize;
+        let jobs = SendMessageW(GetDlgItem(h, JOBS), 0x147, 0, 0) as usize;
         let trusted = if job == Job::Build {
-            let q=format!("Proje betikleri Windows hesabınızla kod çalıştırabilir ve internetten bağımlılık indirebilir.\n\nKaynak: {selected}\n\nKaynağa güveniyor ve derlemeyi başlatmak istiyor musunuz?");
+            let Some((_, label)) = PROFILES.get(profile) else {
+                popup(h, "Önce hedef profilini seçin.");
+                return;
+            };
+            let Some(workers) = WORKERS.get(jobs) else {
+                popup(h, "Önce paralel iş sayısını seçin.");
+                return;
+            };
+            let q = format!("Proje betikleri Windows hesabınızla kod çalıştırabilir ve internetten bağımlılık indirebilir.\n\nKaynak: {}\nProfil: {label}\nParalel iş: {workers}\n\nBu kaynağa güveniyor ve derlemeyi başlatmak istiyor musunuz?",selected.display());
             if MessageBoxW(
                 h,
                 wide(&q).as_ptr(),
@@ -536,7 +1012,7 @@ mod gui {
         } else {
             false
         };
-        let args = match arguments(job, std::path::Path::new(selected), profile, trusted) {
+        let args = match arguments(job, &selected, profile, jobs, trusted) {
             Ok(v) => v,
             Err(e) => {
                 popup(h, &e);
@@ -574,6 +1050,8 @@ mod gui {
                 seconds: 0,
             })
         });
+        SetFocus(GetDlgItem(h, LOG));
+        clear_outputs(h);
         for id in BUTTONS {
             EnableWindow(GetDlgItem(h, id), 0);
         }
@@ -639,18 +1117,28 @@ mod gui {
             }
             let bad = res.is_err();
             let name = match res {
-                Ok(()) => match job {
-                    Job::Build => "Derleme tamamlandı",
-                    Job::Plan => "Plan hazır",
-                    Job::Doctor => "Denetim tamamlandı",
-                },
+                Ok(files) => {
+                    OUTPUTS.with(|paths| *paths.borrow_mut() = files);
+                    match job {
+                        Job::Build => "Derleme tamamlandı",
+                        Job::Plan => "Plan hazır",
+                        Job::Doctor => "Denetim tamamlandı",
+                    }
+                }
                 Err(e) => {
                     log(h, &format!("\r\n{e}\r\n"));
                     "İşlem başarısız"
                 }
             };
+            update_actions(h);
             status(h, format!("{name}   /   {sec:.2} sn"), bad);
-            SetFocus(GetDlgItem(h, PLAN));
+            let focus = match (job, bad) {
+                (Job::Build, false) => REVEAL,
+                (Job::Plan, false) => BUILD,
+                (Job::Doctor, _) => DOCTOR,
+                _ => PLAN,
+            };
+            SetFocus(GetDlgItem(h, focus));
         }
     }
     unsafe fn box_fill(dc: H, r: Rect, c: u32) {
@@ -728,13 +1216,28 @@ mod gui {
             MoveWindow(GetDlgItem(h, id), x, dp(y), width.max(1), height.max(1), 1);
         };
         place(DOCTOR, w - dp(164), 24, dp(136), dp(34));
-        place(PATH, dp(57), 137, w - dp(333), dp(25));
-        place(DIR, w - dp(260), 132, dp(98), dp(35));
-        place(ARCHIVE, w - dp(155), 132, dp(107), dp(35));
-        place(PROFILE, dp(29), 216, (w - dp(337)).min(dp(334)), dp(245));
-        place(PLAN, w - dp(283), 211, dp(107), dp(39));
+        place(SOURCE_LABEL, dp(49), 87, w - dp(98), dp(34));
+        place(PATH, dp(57), 137, w - dp(432), dp(25));
+        place(PASTE, w - dp(352), 132, dp(86), dp(35));
+        place(DIR, w - dp(259), 132, dp(95), dp(35));
+        place(ARCHIVE, w - dp(157), 132, dp(109), dp(35));
+        let profile_width = (w - dp(489)).min(dp(334));
+        place(PROFILE_LABEL, dp(29), 189, profile_width, dp(23));
+        place(PROFILE, dp(29), 216, profile_width, dp(245));
+        place(JOBS_LABEL, dp(42) + profile_width, 189, dp(140), dp(23));
+        place(JOBS, dp(42) + profile_width, 216, dp(140), dp(145));
+        place(PLAN, w - dp(286), 211, dp(109), dp(39));
         place(BUILD, w - dp(165), 211, dp(137), dp(39));
-        place(LOG, dp(43), 304, w - dp(86), b - dp(364));
+        place(LOG_LABEL, dp(28), 259, dp(160), dp(30));
+        place(STATUS_LABEL, dp(190), 259, w - dp(218), dp(30));
+        place(LOG, dp(43), 304, w - dp(86), b - dp(372));
+        place(
+            REVEAL,
+            w - dp(190),
+            (b * 96 / SCALE.with(|x| x.get())) - 46,
+            dp(162),
+            dp(36),
+        );
         InvalidateRect(h, null(), 0);
     }
     unsafe fn paint(h: H) {
@@ -773,59 +1276,18 @@ mod gui {
         box_fill(dc, drop, WHITE);
         border(dc, drop, HAIR);
         box_fill(dc, rect(dp(28), dp(79), dp(4), dp(107)), TEAL);
-        text(
-            dc,
-            1,
-            INK,
-            rect(dp(50), dp(87), w - dp(99), dp(34)),
-            "Proje klasörünü veya ZIP dosyasını buraya sürükleyin",
-            0,
-        );
-        border(dc, rect(dp(48), dp(132), w - dp(320), dp(35)), HAIR);
-        text(
-            dc,
-            4,
-            MUTED,
-            rect(dp(29), dp(189), dp(320), dp(23)),
-            "HEDEF PROFİLİ",
-            0,
-        );
-        text(
-            dc,
-            4,
-            MUTED,
-            rect(dp(28), dp(259), dp(175), dp(30)),
-            "İŞLEM GÜNLÜĞÜ",
-            0,
-        );
-        let col = if FAILURE.with(|x| x.get()) {
-            0x2f349c
-        } else if busy() {
-            0x225ca3
-        } else {
-            TEAL
-        };
-        STATUS.with(|s| {
-            text(
-                dc,
-                1,
-                col,
-                rect(dp(190), dp(259), w - dp(218), dp(30)),
-                s.borrow().as_str(),
-                2,
-            )
-        });
+        border(dc, rect(dp(48), dp(132), w - dp(415), dp(35)), HAIR);
         box_fill(
             dc,
-            rect(dp(28), dp(292), w - dp(56), (b - dp(340)).max(1)),
+            rect(dp(28), dp(292), w - dp(56), (b - dp(348)).max(1)),
             DARK,
         );
         text(
             dc,
             0,
             MUTED,
-            rect(dp(29), b - dp(45), w - dp(58), dp(37)),
-            "Derleme proje kodunu çalıştırabilir. Yalnızca güvendiğiniz kaynakları onaylayın.",
+            rect(dp(29), b - dp(46), w - dp(230), dp(36)),
+            "Ctrl+L   Yol      Ctrl+P   Plan      F5   Derle      Ctrl+E   Çıktı",
             0,
         );
         EndPaint(h, &p);
@@ -833,32 +1295,48 @@ mod gui {
     unsafe extern "system" fn wnd(h: H, m: u32, w: usize, l: H) -> H {
         match m {
             1 => {
+                label(
+                    h,
+                    SOURCE_LABEL,
+                    "Ka&ynak   /   Klasör, proje dosyası veya ZIP sürükleyin",
+                    0,
+                    1,
+                );
                 let e = control(h, "EDIT", PATH, "", 0x80, 0);
                 SendMessageW(e, 0xc5, 32767, 0);
                 SendMessageW(e, 0x1501, 0, wide("Klasör veya arşiv yolu").as_ptr() as H);
+                control(h, "BUTTON", PASTE, "Yapış&tır", 0xb, 1);
                 control(h, "BUTTON", DIR, "&Klasör seç", 0xb, 1);
-                control(h, "BUTTON", ARCHIVE, "&ZIP seç", 0xb, 1);
+                control(h, "BUTTON", ARCHIVE, "Dosya / &ZIP", 0xb, 1);
+                label(h, PROFILE_LABEL, "HEDEF P&ROFİLİ", 0, 4);
                 let combo = control(h, "COMBOBOX", PROFILE, "", 0x203, 0);
-                for p in [
-                    "Otomatik algıla",
-                    "Rust  /  Cargo",
-                    "Python  /  PyInstaller",
-                    "Node.js  /  SEA",
-                    "Android  /  APK",
-                    "Özel  /  tezgah.json",
-                ] {
+                for (_, p) in PROFILES {
                     SendMessageW(combo, 0x143, 0, wide(p).as_ptr() as H);
                 }
                 SendMessageW(combo, 0x151, usize::MAX, dp(26) as H);
                 SendMessageW(combo, 0x14e, 0, 0);
+                SendMessageW(combo, 0x160, dp(240) as usize, 0);
+                label(h, JOBS_LABEL, "PARALEL İ&Ş", 0, 4);
+                let jobs = control(h, "COMBOBOX", JOBS, "", 0x203, 0);
+                for value in WORKERS {
+                    SendMessageW(jobs, 0x143, 0, wide(value).as_ptr() as H);
+                }
+                SendMessageW(jobs, 0x151, usize::MAX, dp(26) as H);
+                SendMessageW(jobs, 0x14e, 0, 0);
                 control(h, "BUTTON", PLAN, "&Planı gör", 0xb, 1);
                 control(h, "BUTTON", BUILD, "&Derle", 0xb, 1);
                 control(h, "BUTTON", DOCTOR, "&Araçları denetle", 0xb, 1);
-                let out=control(h,"EDIT",LOG,"Bir klasör veya ZIP seçin, ardından Derle’ye basın.\r\nÖnce komutları incelemek için Planı gör’ü seçin.",0x00200844,3);
+                label(h, STATUS_LABEL, "Hazır", 2 | 0x80, 1);
+                label(h, LOG_LABEL, "İŞLEM &GÜNLÜĞÜ", 0, 4);
+                let out = control(h, "EDIT", LOG,
+                    "Dosya Gezgini’nden kopyalayıp Ctrl+V ile yapıştırın veya buraya sürükleyin.\r\n\r\nPlanı gör   Proje kodunu çalıştırmadan komutları inceler.\r\nDerle       Onayınızdan sonra projeyi çalıştırıp paketler.\r\nParalel iş  Cargo, CMake ve Gradle için işçi sayısını belirler.\r\n\r\nYalnızca güvendiğiniz kaynakları derleyin.",
+                    0x00200844, 3);
+                control(h, "BUTTON", REVEAL, "Çıktıyı göster", 0xb, 1);
                 SendMessageW(out, 0xc5, 400000, 0);
-                if BUTTONS.iter().any(|id| GetDlgItem(h, *id) == 0) || out == 0 {
+                if (PATH..=JOBS).any(|id| GetDlgItem(h, id) == 0) {
                     return -1;
                 }
+                update_actions(h);
                 DragAcceptFiles(h, 1);
                 layout(h);
                 0
@@ -890,11 +1368,28 @@ mod gui {
                 }
             }
             0x133 | 0x138 => {
-                let log = l == GetDlgItem(h, LOG);
-                let bg = if log { DARK } else { WHITE };
+                let (idx, bg, ink) = if l == GetDlgItem(h, LOG) {
+                    (2, DARK, INVERSE)
+                } else if l == GetDlgItem(h, STATUS_LABEL) {
+                    let col = if FAILURE.with(|x| x.get()) {
+                        0x2f349c
+                    } else if busy() {
+                        0x225ca3
+                    } else {
+                        TEAL
+                    };
+                    (0, PAPER, col)
+                } else if l == GetDlgItem(h, LOG_LABEL)
+                    || l == GetDlgItem(h, PROFILE_LABEL)
+                    || l == GetDlgItem(h, JOBS_LABEL)
+                {
+                    (0, PAPER, MUTED)
+                } else {
+                    (1, WHITE, INK)
+                };
                 SetBkColor(w as H, bg);
-                SetTextColor(w as H, if log { INVERSE } else { INK });
-                BRUSH.with(|b| b.get()[if log { 2 } else { 1 }])
+                SetTextColor(w as H, ink);
+                BRUSH.with(|b| b.get()[idx])
             }
             0x233 => {
                 on_drop(h, w as H);
@@ -905,6 +1400,8 @@ mod gui {
                 if w >> 16 == 0 && !busy() {
                     match id {
                         DIR => folder(h),
+                        PASTE => paste(h),
+                        REVEAL => reveal(h),
                         ARCHIVE => archive(h),
                         DOCTOR => begin(h, Job::Doctor),
                         PLAN => begin(h, Job::Plan),
@@ -912,11 +1409,13 @@ mod gui {
                         _ => (),
                     }
                 } else if !busy()
-                    && (id == PATH && (w >> 16) == 0x300 || id == PROFILE && (w >> 16) == 1)
+                    && (id == PATH && (w >> 16) == 0x300
+                        || matches!(id, PROFILE | JOBS) && (w >> 16) == 1)
                 {
+                    clear_outputs(h);
                     set(
                         GetDlgItem(h, LOG),
-                        "Seçim değişti. Yeni planı görmek için Planı gör düğmesine basın.",
+                        "Planı görmek için Ctrl+P, derlemeyi başlatmak için F5.\r\nParalel iş sayısı Cargo, CMake ve Gradle için geçerlidir.\r\nYalnızca güvendiğiniz kaynakları onaylayın.",
                     );
                     status(h, "Hazır".into(), false);
                 }
@@ -938,6 +1437,55 @@ mod gui {
             }
             _ => DefWindowProcW(h, m, w, l),
         }
+    }
+    unsafe fn shortcut(h: H, msg: &Msg) -> bool {
+        if msg.m != 0x100 || GetKeyState(0x12) < 0 {
+            return false;
+        }
+        let focus = GetFocus();
+        let ctrl = GetKeyState(0x11) < 0;
+        let shift = GetKeyState(0x10) < 0;
+        let path = GetDlgItem(h, PATH);
+        let combo = GetDlgItem(h, PROFILE);
+        let jobs = GetDlgItem(h, JOBS);
+        if ctrl && msg.w == 0x41 && (focus == path || focus == GetDlgItem(h, LOG)) {
+            SendMessageW(focus, 0xb1, 0, -1);
+            return true;
+        }
+        if busy()
+            || (msg.l & (1 << 30)) != 0
+            || SendMessageW(combo, 0x157, 0, 0) != 0
+            || SendMessageW(jobs, 0x157, 0, 0) != 0
+        {
+            return false;
+        }
+        match (ctrl, msg.w) {
+            (true, 0x4c) => {
+                SetFocus(path);
+                SendMessageW(path, 0xb1, 0, -1);
+            }
+            (true, 0x56) => paste(h),
+            (true, 0x4f) if shift => archive(h),
+            (true, 0x4f) => folder(h),
+            (true, 0x50) => begin(h, Job::Plan),
+            (true, 0x45) => reveal(h),
+            (false, 0x74) => begin(h, Job::Build),
+            (false, 0x0d) if focus == path || focus == combo || focus == jobs => {
+                begin(h, Job::Plan)
+            }
+            (false, 0x0d) => {
+                if [PASTE, DIR, ARCHIVE, PLAN, BUILD, DOCTOR, REVEAL]
+                    .iter()
+                    .any(|id| GetDlgItem(h, *id) == focus)
+                {
+                    SendMessageW(focus, 0xf5, 0, 0);
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        true
     }
     pub unsafe fn run() {
         SetProcessDPIAware();
@@ -1038,7 +1586,7 @@ mod gui {
         SetFocus(GetDlgItem(h, PATH));
         let mut msg: Msg = zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
-            if IsDialogMessageW(h, &mut msg) == 0 {
+            if !shortcut(h, &msg) && IsDialogMessageW(h, &mut msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -1061,25 +1609,92 @@ mod tests {
     #[test]
     fn trust_only_for_confirmed_build() {
         let dir = Path::new("D:\\Mavi Proje\\Ödev & iş.zip");
-        assert!(arguments(Job::Build, dir, 0, false).is_err());
-        assert!(arguments(Job::Plan, dir, 100, false).is_err());
+        assert!(arguments(Job::Build, dir, 0, 0, false).is_err());
+        assert!(arguments(Job::Plan, dir, 100, 0, false).is_err());
         for p in 0..PROFILES.len() {
-            let a = arguments(Job::Build, dir, p, true).unwrap();
+            let a = arguments(Job::Build, dir, p, 0, true).unwrap();
             assert_eq!(a[2], dir.as_os_str());
-            assert_eq!(a[4], PROFILES[p]);
+            assert_eq!(a[4], PROFILES[p].0);
+            assert_eq!(a[6], "--json");
             assert_eq!(a[5], "--trusted");
-            assert!(!arguments(Job::Plan, dir, p, false)
+            assert!(!arguments(Job::Plan, dir, p, 0, false)
                 .unwrap()
                 .iter()
                 .any(|s| s == "--trusted"));
         }
         assert_eq!(
-            arguments(Job::Doctor, Path::new(""), 0, false)
+            arguments(Job::Doctor, Path::new(""), 0, 0, false)
                 .unwrap()
                 .len(),
-            1
+            2
         );
     }
+    #[test]
+    fn parallelism_is_explicit_and_never_added_to_doctor() {
+        let dir = Path::new("D:\\Proje");
+        for job in [Job::Plan, Job::Build] {
+            assert!(!arguments(job, dir, 0, 0, true)
+                .unwrap()
+                .iter()
+                .any(|arg| arg == "--jobs"));
+            assert!(arguments(job, dir, 0, WORKERS.len(), true).is_err());
+            for workers in [1, 2] {
+                let a = arguments(job, dir, 0, workers, true).unwrap();
+                let i = a.iter().position(|arg| arg == "--jobs").unwrap();
+                assert_eq!(a[i + 1].to_str().unwrap(), workers.to_string());
+            }
+        }
+        let args = arguments(Job::Doctor, dir, 0, 2, true).unwrap();
+        assert_eq!(args, ["doctor", "--json"]);
+    }
+    #[test]
+    fn quoted_manifest_selects_its_project_and_never_executes_a_file() {
+        let dir = std::env::temp_dir().join(format!("Tezgâh UI & proje {}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(source(&dir.to_string_lossy()).unwrap(), dir);
+        for name in [
+            "Cargo.toml",
+            "CMakeLists.txt",
+            "package.json",
+            "tezgah.json",
+            "settings.gradle.kts",
+            "pyproject.toml",
+            "gradlew.bat",
+            "Ödev.ZIP",
+            "program.exe",
+            "unrelated.py",
+        ] {
+            let file = dir.join(name);
+            std::fs::write(&file, b"").unwrap();
+            let raw = format!("  \"{}\"\r\n", file.display());
+            let parsed = source(&raw);
+            match name {
+                "Ödev.ZIP" => assert_eq!(parsed.unwrap(), file),
+                "program.exe" | "unrelated.py" => assert!(parsed.is_err()),
+                _ => assert_eq!(parsed.unwrap(), dir),
+            }
+            std::fs::remove_file(file).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_or_nonlocal_inputs_are_rejected_before_use() {
+        for src in [
+            "",
+            "\"\"",
+            "\"truncated",
+            "abc.zip",
+            "a\nb",
+            r"\\server\share\project",
+            r"\\?\C:\test.zip",
+            "C:\\p\u{202e}x.zip",
+        ] {
+            assert!(source(src).is_err());
+        }
+        assert!(PROFILES.iter().any(|(key, _)| *key == "cmake"));
+    }
+
     #[test]
     fn missing_cli_reports_failure() {
         let (tx, _rx) = sync_channel(4);

@@ -54,7 +54,7 @@ fn checked_name(raw: &str) -> Result<(PathBuf, String), String> {
 }
 
 fn project_subdir(mut p: PathBuf) -> PathBuf {
-    const MARKERS: &[&str] = &["tezgah.json","Cargo.toml","Cargo.lock","package.json",
+    const MARKERS: &[&str] = &["tezgah.json","Cargo.toml","Cargo.lock","package.json","CMakeLists.txt",
         "pyproject.toml","main.py","app.py","gradlew","gradlew.bat","settings.gradle","settings.gradle.kts"];
     for _ in 0..4 {
         if MARKERS.iter().any(|n|p.join(n).is_file()) { return p; }

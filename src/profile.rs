@@ -23,6 +23,10 @@ struct Config {
 
 pub enum Target {
     Cargo,
+    CMake {
+        bin: Option<String>,
+        run_id: String,
+    },
     Python {
         out: PathBuf,
     },
@@ -37,6 +41,7 @@ pub enum Target {
     },
     Custom(Vec<PathBuf>),
 }
+#[derive(Clone)]
 pub struct Step {
     pub program: PathBuf,
     pub args: Vec<String>,
@@ -81,7 +86,7 @@ pub fn contained(root: &Path, p: &Path) -> AppResult<PathBuf> {
     }
     Ok(real)
 }
-fn identifier(name: &str) -> AppResult<&str> {
+pub(crate) fn identifier(name: &str) -> AppResult<&str> {
     if name.is_empty()
         || name.starts_with(['-', '.'])
         || name.ends_with('.')
@@ -130,6 +135,7 @@ fn select(root: &Path, c: &Config, requested: &str) -> AppResult<String> {
     let mut choices = Vec::new();
     for (p, signals) in [
         ("rust", &["Cargo.toml"][..]),
+        ("cmake", &["CMakeLists.txt"][..]),
         ("python", &["main.py", "app.py", "pyproject.toml"][..]),
         ("node", &["package.json", "index.js", "index.cjs"][..]),
         (
@@ -191,7 +197,8 @@ fn pick_tool(names: &[&str]) -> PathBuf {
         .find_map(|n| tool(n))
         .unwrap_or_else(|| PathBuf::from(names[0]))
 }
-pub fn make(root: &Path, requested: &str) -> AppResult<Plan> {
+pub fn make(root: &Path, requested: &str, jobs: usize) -> AppResult<Plan> {
+    let jobs = jobs.to_string();
     let c: Config = if root.join("tezgah.json").exists() {
         read_config(root, "tezgah.json")?
     } else {
@@ -207,7 +214,7 @@ pub fn make(root: &Path, requested: &str) -> AppResult<Plan> {
             .as_nanos(),
         std::process::id()
     );
-    let dir = root.join(".tezgah").join("dist").join(id);
+    let dir = root.join(".tezgah").join("dist").join(&id);
     let output = || -> AppResult<PathBuf> {
         let fallback = root
             .file_name()
@@ -230,6 +237,8 @@ pub fn make(root: &Path, requested: &str) -> AppResult<Plan> {
                 &[
                     "build",
                     "--release",
+                    "--jobs",
+                    &jobs,
                     "--message-format=json-render-diagnostics",
                 ],
             );
@@ -242,6 +251,45 @@ pub fn make(root: &Path, requested: &str) -> AppResult<Plan> {
             }
             steps.push(s);
             ("Rust / Cargo • release", Target::Cargo)
+        }
+        "cmake" => {
+            entry(root, "CMakeLists.txt")?;
+            if let Some(name) = &c.bin {
+                identifier(name)?;
+            }
+            let cmake = pick_tool(&["cmake"]);
+            steps.push(Step::new(
+                &cmake,
+                &[
+                    "-S",
+                    ".",
+                    "-B",
+                    ".tezgah/cmake",
+                    "-DCMAKE_BUILD_TYPE=Release",
+                ],
+            ));
+            let mut build = Step::new(
+                cmake,
+                &[
+                    "--build",
+                    ".tezgah/cmake",
+                    "--config",
+                    "Release",
+                    "--parallel",
+                    &jobs,
+                ],
+            );
+            if let Some(name) = &c.bin {
+                build.args.extend(["--target".to_owned(), name.clone()]);
+            }
+            steps.push(build);
+            (
+                "C/C++ / CMake • Release",
+                Target::CMake {
+                    bin: c.bin,
+                    run_id: id,
+                },
+            )
         }
         "python" => {
             let file = c
@@ -396,6 +444,7 @@ pub fn make(root: &Path, requested: &str) -> AppResult<Plan> {
             s.args.extend([
                 task.clone(),
                 "--build-cache".into(),
+                format!("--max-workers={jobs}"),
                 "--console=plain".into(),
             ]);
             steps.push(s);

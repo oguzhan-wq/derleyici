@@ -1,4 +1,4 @@
-# Tezgâh 0.1.0
+# Tezgâh 0.1.1
 
 Tezgâh, proje türünü algılayan yerel bir derleme ve paketleme yöneticisidir. Kendi derleyicilerini icat etmez; yerelde kurulu araçları çalıştırır. Proje içeriğini sunucuya yüklemez. Derleme aracı kendi bağımlılıklarını indirmeye çalışabilir.
 
@@ -14,6 +14,7 @@ Tezgâh, proje türünü algılayan yerel bir derleme ve paketleme yöneticisidi
 | Rust uygulaması | Cargo, proje araç zinciri | Windows’ta EXE |
 | Python uygulaması | Python + o Python ortamında PyInstaller | Windows’ta EXE |
 | JavaScript CLI | Node ≥25.5 ve gerektiğinde yerel esbuild | Windows’ta Node SEA EXE |
+| C/C++ uygulaması | CMake + uygun C/C++ araç zinciri | Windows’ta EXE |
 | Android uygulaması | Projenin Gradle Wrapper’ı, JDK, Android SDK | APK (varsayılan debug) |
 | Başka araç | `tezgah.json` içinde komut, argümanlar ve çıktı yolları | Projeye göre |
 
@@ -30,5 +31,7 @@ tezgah build --project "C:\Projeler\Ornek" --profile auto --trusted
 ```
 
 `--trusted` yalnız kaynağı ve proje betiklerini tanıdığında kullan. Ayrıntılı ayarlar için kaynak paketindeki örneklere bak.
+
+Ekonomi seçeneği desteklenen araçların eşzamanlı iş sayısını en çok ikiye düşürür. Tam işlemci veya bellek kısıtlaması değildir.
 
 İlk derleme, bağımlılıkları indirmesi veya yerel önbelleği doldurması gerektiğinde daha uzun sürebilir. Hız proje, araç zinciri, disk ve önceki derlemelere bağlıdır.
