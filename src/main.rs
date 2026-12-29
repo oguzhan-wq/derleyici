@@ -11,6 +11,23 @@ use std::{
 
 type AppResult<T> = Result<T, String>;
 
+// Keep a deliberate cancellation separate from ordinary tool or I/O failures.
+enum BuildStop {
+    Error(String),
+    Canceled,
+}
+impl From<String> for BuildStop {
+    fn from(message: String) -> Self {
+        Self::Error(message)
+    }
+}
+impl From<&str> for BuildStop {
+    fn from(message: &str) -> Self {
+        Self::Error(message.to_owned())
+    }
+}
+type BuildResult<T> = Result<T, BuildStop>;
+
 #[derive(Clone, Copy)]
 struct Reporter {
     json: bool,
@@ -24,6 +41,17 @@ impl Reporter {
             println!("{}", message);
         }
     }
+    fn timing(self, stage: &str, message: &str, elapsed_ms: u128) {
+        if self.json {
+            println!(
+                "{}",
+                json!({"kind":"timing","stage":stage,"message":message,"elapsed_ms":elapsed_ms})
+            );
+        } else {
+            println!("{message} • {:.2} sn", elapsed_ms as f64 / 1000.);
+        }
+    }
+
     fn finish(self, outputs: &[PathBuf], elapsed_ms: u128) {
         let message = format!("Tamamlandı • {:.2} sn", elapsed_ms as f64 / 1000.);
         if self.json {
@@ -69,6 +97,7 @@ fn doctor(r: Reporter) {
     );
     for name in [
         "cargo", "python", "python3", "py", "node", "java", "cmake", "cl", "clang++", "g++",
+        "ccache",
     ] {
         r.say(
             "tool",
@@ -93,7 +122,7 @@ fn default_jobs(cores: usize) -> usize {
     (cores / 2).clamp(1, 4)
 }
 
-fn run(r: Reporter, args: Vec<String>) -> AppResult<()> {
+fn run(r: Reporter, args: Vec<String>) -> BuildResult<()> {
     let start = Instant::now();
     let action = args.first().map(String::as_str).unwrap_or("--help");
     match action {
@@ -107,12 +136,14 @@ fn run(r: Reporter, args: Vec<String>) -> AppResult<()> {
             return Ok(());
         }
         "--help" | "-h" => {
-            r.say("log","tezgah doctor [--json]\ntezgah plan --project <klasör|zip> [--profile auto|python|rust|node|cmake|android|custom] [--jobs 1..64] [--json]\ntezgah build --project <klasör|zip> --trusted [--profile ...] [--jobs 1..64] [--json]\n--jobs: Cargo, CMake ve Gradle için eşzamanlı iş sayısı. Varsayılan: kullanılabilir işlemcilerin yarısı (1–4).\nYalnızca güvendiğiniz projeleri derleyin. Derleme, kod çalıştırabilir ve araçlar bağımlılık indirebilir.");
+            r.say("log","tezgah doctor [--json]\ntezgah plan --project <klasör|zip> [--profile auto|python|rust|node|cmake|android|custom] [--jobs 1..64] [--compiler-cache ccache] [--json]\ntezgah build --project <klasör|zip> --trusted [--profile ...] [--jobs 1..64] [--compiler-cache ccache] [--cancel-file <yol>] [--json]\n--compiler-cache ccache: CMake + Ninja/Makefiles için yerel derleyici önbelleği (önceden kurulu ccache gerekli).\n--jobs: Cargo, CMake ve Gradle için eşzamanlı iş sayısı. Varsayılan: kullanılabilir işlemcilerin yarısı (1–4).\nYalnızca güvendiğiniz projeleri derleyin. Derleme, kod çalıştırabilir ve araçlar bağımlılık indirebilir.");
             return Ok(());
         }
         _ => return Err("Geçersiz komut. Yardım: tezgah --help".into()),
     }
     let mut path = None;
+    let mut cancel_path = None;
+    let mut compiler_cache = false;
     let mut profile = "auto";
     let mut trusted = false;
     let mut jobs = default_jobs(std::thread::available_parallelism().map_or(1, usize::from));
@@ -122,6 +153,18 @@ fn run(r: Reporter, args: Vec<String>) -> AppResult<()> {
             "--profile" => profile = it.next().ok_or("Profil eksik.")?,
             "--project" => path = Some(Path::new(it.next().ok_or("Proje yolu eksik.")?)),
             "--trusted" => trusted = true,
+            "--compiler-cache" => {
+                if it.next().map(String::as_str) != Some("ccache") {
+                    return Err("--compiler-cache için yalnızca ccache destekleniyor.".into());
+                }
+                compiler_cache = true;
+            }
+            "--cancel-file" if action == "build" => {
+                if cancel_path.is_some() {
+                    return Err("Yalnızca bir iptal yolu verin.".into());
+                }
+                cancel_path = Some(Path::new(it.next().ok_or("İptal yolu eksik.")?));
+            }
             "--jobs" => {
                 jobs = it
                     .next()
@@ -130,12 +173,14 @@ fn run(r: Reporter, args: Vec<String>) -> AppResult<()> {
                     .ok_or("--jobs değeri 1 ile 64 arasında bir tam sayı olmalı.")?;
             }
             "--json" => {}
-            _ => return Err(format!("Bilinmeyen seçenek: {arg}")),
+            _ => return Err(format!("Bilinmeyen seçenek: {arg}").into()),
         }
     }
     if action == "build" && !trusted {
         return Err("Güven onayı eksik. Önce planı inceleyin; yalnızca güvendiğiniz projelerde --trusted kullanın.".into());
     }
+    let cancel = engine::CancelToken::new(cancel_path)?;
+    cancel.checkpoint()?;
     let input = path.ok_or("--project ile kaynak klasörü veya ZIP dosyası seçin.")?;
     if input.is_file() {
         r.say(
@@ -143,8 +188,17 @@ fn run(r: Reporter, args: Vec<String>) -> AppResult<()> {
             "Arşiv denetleniyor ve ayrı bir çalışma alanına açılıyor…",
         );
     }
+    let import_started = Instant::now();
     let root = native_path(archive::resolve_project(input)?);
-    let plan = profile::make(&root, profile, jobs)?;
+    if input.is_file() && action == "build" {
+        r.timing(
+            "import",
+            "Arşiv açıldı ve denetlendi",
+            import_started.elapsed().as_millis(),
+        );
+    }
+    cancel.checkpoint()?;
+    let plan = profile::make(&root, profile, jobs, compiler_cache)?;
     r.say("plan", format!("Kaynak: {}", root.display()));
     r.say("plan", format!("Profil: {}", plan.label));
     if matches!(
@@ -158,6 +212,12 @@ fn run(r: Reporter, args: Vec<String>) -> AppResult<()> {
         "plan",
         "Derleme işlemi Windows’ta normalin altında öncelikle başlatılır.",
     );
+    if compiler_cache {
+        r.say(
+            "plan",
+            "CMake için yerel ccache: .tezgah/ccache. Ağ önbelleği kapalı.",
+        );
+    }
     for step in &plan.steps {
         r.say(
             "plan",
@@ -168,7 +228,8 @@ fn run(r: Reporter, args: Vec<String>) -> AppResult<()> {
         r.say("plan", "CMake File API ile tek uygulama hedefi seçilir. Birden fazla hedef varsa tezgah.json içine bin ekleyin.");
     }
     if action == "build" {
-        let outputs = engine::execute(&root, &plan, r)?;
+        let outputs = engine::execute(&root, &plan, &cancel, r)?;
+        cancel.checkpoint()?;
         r.finish(&outputs, start.elapsed().as_millis());
     } else {
         r.say("plan", "Plan hazır. Proje kodu çalıştırılmadı.");
@@ -176,13 +237,25 @@ fn run(r: Reporter, args: Vec<String>) -> AppResult<()> {
     Ok(())
 }
 fn main() {
+    #[cfg(windows)]
+    engine::maybe_run_trampoline();
     let args: Vec<_> = env::args().skip(1).collect();
     let r = Reporter {
         json: args.iter().any(|s| s == "--json"),
     };
-    if let Err(e) = run(r, args) {
-        r.say("error", format!("HATA: {e}"));
-        std::process::exit(1);
+    match run(r, args) {
+        Ok(()) => {}
+        Err(BuildStop::Canceled) => {
+            r.say(
+                "canceled",
+                "Derleme iptal edildi. Bu işlem için çıktı yayımlanmadı.",
+            );
+            std::process::exit(130);
+        }
+        Err(BuildStop::Error(e)) => {
+            r.say("error", format!("HATA: {e}"));
+            std::process::exit(1);
+        }
     }
 }
 

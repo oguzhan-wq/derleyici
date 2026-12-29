@@ -35,12 +35,20 @@ jobs:
         env:
           PYTHONUTF8: '1'
         run: python -u ci/check_builds.py
+      - name: Cancel a running build through the release EXE
+        shell: pwsh
+        run: python -u ci/check_cancel.py
+      - name: Measure real incremental C++ builds
+        shell: pwsh
+        env:
+          PYTHONUTF8: '1'
+        run: python -u ci/benchmark_cmake.py
       - name: Build, install, smoke-test and uninstall
         shell: pwsh
         run: ./ci/windows-smoke.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: Tezgah-0.1.1-Windows-x64
+          name: Tezgah-0.2.0-Windows-x64
           path: teslim/
           if-no-files-found: error
           retention-days: 30
@@ -68,3 +76,23 @@ jobs:
           cp -R ornekler/android-merhaba/. "$stage/"
           (cd "$stage"; gradle wrapper --gradle-version 8.9)
           python3 -u ci/check_builds.py --android "$stage"
+
+  linux-performance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate real CMake incremental and ccache builds
+        shell: bash
+        env:
+          CMAKE_GENERATOR: Ninja
+        run: |
+          if ! command -v ccache >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ccache
+          fi
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --release --bin tezgah
+          python3 -u ci/benchmark_cmake.py --ccache

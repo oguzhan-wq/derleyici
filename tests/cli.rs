@@ -288,3 +288,244 @@ fn jobs_bounds_and_native_driver_arguments() {
     }
     assert!(!p.0.join(".tezgah").exists());
 }
+
+// Test harness subprocesses use the actual CLI, shell-free on Windows too.
+#[test]
+fn cancel_fixture_parent() {
+    if !std::path::Path::new("cancel-test-fixture").is_file() {
+        return;
+    }
+    let mut child = Command::new(env::current_exe().unwrap())
+        .args(["--exact", "cancel_fixture_descendant"])
+        .spawn()
+        .unwrap();
+    let _ = child.wait();
+}
+
+#[test]
+fn cancel_fixture_descendant() {
+    if !std::path::Path::new("cancel-test-fixture").is_file() {
+        return;
+    }
+    fs::write("descendant-started", b"ready").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    fs::write("descendant-finished", b"not killed").unwrap();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn canceled_build_kills_descendants_without_result_or_unrelated_kills() {
+    use std::{
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+    let p = Project::new();
+    let unrelated = Project::new();
+    let token_root = Project::new();
+    let token = token_root.0.join("iptal");
+    p.file("cancel-test-fixture", "allow");
+    unrelated.file("cancel-test-fixture", "allow");
+    p.file("retained-output.txt", "earlier build");
+    p.config(json!({
+         "command":env::current_exe().unwrap(),
+         "args":["--exact","cancel_fixture_parent"],
+         "outputs":["retained-output.txt"]
+    }));
+    let other = Command::new(env::current_exe().unwrap())
+        .current_dir(&unrelated.0)
+        .args(["--exact", "cancel_fixture_descendant"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_tezgah"))
+        .args(["build", "--trusted", "--json", "--project"])
+        .arg(&p.0)
+        .arg("--cancel-file")
+        .arg(&token)
+        .env("RUST_TEST_THREADS", "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !p.0.join("descendant-started").is_file() {
+        if cli.try_wait().unwrap().is_some() {
+            let o = cli.wait_with_output().unwrap();
+            panic!(
+                "build stopped before descendant spawned: {}",
+                String::from_utf8_lossy(&o.stdout)
+            );
+        }
+        if start.elapsed() > Duration::from_secs(6) {
+            fs::File::create_new(&token).unwrap();
+            let _ = cli.wait();
+            panic!("timed out waiting for the descendant")
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let signal = Instant::now();
+    fs::File::create_new(&token).unwrap();
+    let o = cli.wait_with_output().unwrap();
+    let stdout = String::from_utf8(o.stdout).unwrap();
+    assert_eq!(o.status.code(), Some(130), "{stdout}");
+    assert!(signal.elapsed() < Duration::from_secs(2), "{stdout}");
+    let e = stdout
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(e.last().unwrap()["kind"], "canceled", "{stdout}");
+    assert!(
+        e.iter()
+            .any(|v| v["kind"] == "timing" && v["elapsed_ms"].is_u64()),
+        "{stdout}"
+    );
+    assert!(
+        !e.iter()
+            .any(|v| v["kind"] == "result" || v["kind"] == "error"),
+        "{stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(p.0.join("retained-output.txt")).unwrap(),
+        "earlier build"
+    );
+
+    // The unrelated process must finish; the grandchild owned by Tezgah must not.
+    assert!(other.wait_with_output().unwrap().status.success());
+    thread::sleep(Duration::from_millis(180));
+    assert!(unrelated.0.join("descendant-finished").is_file());
+    assert!(!p.0.join("descendant-finished").exists());
+    // An early click is equivalent to cancellation before the first subprocess is created.
+    fs::remove_file(p.0.join("descendant-started")).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_tezgah"))
+        .args(["build", "--trusted", "--json", "--project"])
+        .arg(&p.0)
+        .arg("--cancel-file")
+        .arg(&token)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(130));
+    assert!(!p.0.join("descendant-started").exists());
+}
+
+#[test]
+fn reports_timed_failures_and_rejects_invalid_indicator() {
+    let p = Project::new();
+    p.config(
+        json!({"command":env!("CARGO_BIN_EXE_tezgah"),"args":["invalid"],"outputs":["not-there"]}),
+    );
+    p.file("invalid-marker", "not a token");
+    let marker = p.0.join("invalid-marker");
+    let missing = p.0.join("missing").join("iptal");
+    for path in [marker, missing] {
+        let events = p.run(
+            "build",
+            &["--trusted", "--cancel-file", path.to_str().unwrap()],
+            false,
+        );
+        assert!(!events.iter().any(|v| v["kind"] == "timing"));
+    }
+    let events = p.run("build", &["--trusted"], false);
+    assert!(events
+        .iter()
+        .any(|v| v["kind"] == "timing" && v["elapsed_ms"].is_u64()));
+}
+
+#[test]
+fn compiler_cache_is_explicit_and_cmake_only() {
+    let p = Project::new();
+    p.file("main.py", "print('hi')");
+    p.run("plan", &["--compiler-cache", "ccache"], false);
+    p.run("plan", &["--compiler-cache", "sccache"], false);
+    p.run("plan", &["--compiler-cache"], false);
+    assert!(!p.0.join(".tezgah").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cmake_ccache_reuses_local_objects_without_external_settings() {
+    if ["cmake", "c++", "make", "ccache"]
+        .iter()
+        .any(|c| Command::new(c).arg("--version").output().is_err())
+    {
+        eprintln!("CMake/ccache not installed; skipping compiler-cache fixture");
+        return;
+    }
+    let p = Project::new();
+    p.file("CMakeLists.txt", "cmake_minimum_required(VERSION 3.15)\nproject(CacheTest LANGUAGES CXX)\nadd_executable(merhaba main.cpp)\n");
+    p.file("main.cpp", "int main(){return 0;}\n");
+    let external = Project::new();
+    external.file("ccache.conf", "disable = true\n");
+
+    let run = || {
+        let result = Command::new(env!("CARGO_BIN_EXE_tezgah"))
+            .args(["build", "--trusted", "--json", "--project"])
+            .arg(&p.0)
+            .args(["--compiler-cache", "ccache", "--jobs", "1"])
+            .env("CMAKE_GENERATOR", "Unix Makefiles")
+            .env("CCACHE_CONFIGPATH", external.0.join("ccache.conf"))
+            .env("CCACHE_DIR", external.0.join("other-cache"))
+            .env("CCACHE_DISABLE", "1")
+            .env(
+                "CCACHE_REMOTE_STORAGE",
+                format!("file://{}", external.0.join("other-remote").display()),
+            )
+            .output()
+            .unwrap();
+        let s = String::from_utf8(result.stdout).unwrap();
+        assert!(result.status.success(), "{s}");
+        let v = serde_json::from_str::<Value>(s.lines().last().unwrap()).unwrap();
+        assert_eq!(v["kind"], "result");
+        assert!(v["outputs"][0]
+            .as_str()
+            .unwrap()
+            .ends_with(".tezgah/cmake-ccache/merhaba"));
+        v["outputs"][0].as_str().unwrap().to_owned()
+    };
+    let out = run();
+    // Force C++ compilation independently of the cache. Do not reuse CMake outputs.
+    assert!(Command::new("cmake")
+        .args(["--build", ".tezgah/cmake-ccache", "--target", "clean"])
+        .current_dir(&p.0)
+        .status()
+        .unwrap()
+        .success());
+    assert!(!std::path::Path::new(&out).exists());
+    assert_eq!(run(), out);
+    assert!(Command::new(out).status().unwrap().success());
+    let mut stats_command = Command::new("ccache");
+    for (key, _) in env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("CCACHE_")
+        {
+            stats_command.env_remove(key);
+        }
+    }
+    let stats = stats_command
+        .arg("--print-stats")
+        .env("CCACHE_DIR", p.0.join(".tezgah/ccache"))
+        .env(
+            "CCACHE_CONFIGPATH",
+            p.0.join(".tezgah/ccache/tezgah-local.conf"),
+        )
+        .output()
+        .unwrap();
+    let log = String::from_utf8(stats.stdout).unwrap();
+    assert!(stats.status.success(), "{log}");
+    assert!(
+        log.lines().any(|row| {
+            let mut columns = row.split_whitespace();
+            matches!(
+                columns.next(),
+                Some("direct_cache_hit" | "preprocessed_cache_hit")
+            ) && columns
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .is_some_and(|n| n > 0)
+        }),
+        "{log}"
+    );
+    assert!(!external.0.join("other-cache").exists());
+    assert!(!external.0.join("other-remote").exists());
+}

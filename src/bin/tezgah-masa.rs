@@ -14,11 +14,16 @@ fn main() {
 mod runner {
     use std::{
         ffi::OsString,
-        io::{BufRead, BufReader, Read},
+        fs::{self, OpenOptions},
+        io::{self, BufRead, BufReader, Read},
         path::{Path, PathBuf},
         process::{Command, Stdio},
-        sync::mpsc::SyncSender,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            mpsc::SyncSender,
+        },
         thread,
+        time::{SystemTime, UNIX_EPOCH},
     };
 
     // The index is the requested worker count. Zero keeps the CLI's
@@ -102,9 +107,87 @@ mod runner {
         Build,
         Doctor,
     }
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Completion {
+        Finished(Vec<PathBuf>),
+        Canceled,
+    }
     pub enum Event {
         Output(String),
-        Done(Result<Vec<PathBuf>, String>),
+        Done(Result<Completion, String>),
+    }
+
+    // Only the GUI creates this per-job directory. Until a user asks to
+    // stop the job, the signal file does not exist. Nothing in the project
+    // or compiler output is ever interpreted as a path to cancel.
+    pub struct CancelFile {
+        dir: PathBuf,
+        path: PathBuf,
+        signaled: bool,
+    }
+    impl CancelFile {
+        pub fn reserve() -> io::Result<Self> {
+            static SERIAL: AtomicU64 = AtomicU64::new(0);
+            let base = std::env::temp_dir();
+            if !local_path(&base) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Yerel bir geçici klasör gerekli.",
+                ));
+            }
+            for _ in 0..32 {
+                let time = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let n = SERIAL.fetch_add(1, Ordering::Relaxed);
+                let dir = base.join(format!("Tezgah-stop-{}-{time:x}-{n:x}", std::process::id()));
+                let mut make = fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    make.mode(0o700);
+                }
+                #[cfg(not(unix))]
+                let _ = &mut make;
+                match make.create(&dir) {
+                    Ok(()) => {
+                        return Ok(Self {
+                            path: dir.join("iptal"),
+                            dir,
+                            signaled: false,
+                        })
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "İş için yeni çalışma klasörü açılamadı.",
+            ))
+        }
+        pub fn request(&mut self) -> io::Result<()> {
+            if !self.signaled {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&self.path)?;
+                self.signaled = true;
+            }
+            Ok(())
+        }
+        pub fn pending(&self) -> bool {
+            self.signaled
+        }
+    }
+    impl Drop for CancelFile {
+        fn drop(&mut self) {
+            if self.signaled {
+                let _ = fs::remove_file(&self.path);
+            }
+            let _ = fs::remove_dir(&self.dir);
+        }
     }
     pub fn arguments(
         job: Job,
@@ -112,6 +195,7 @@ mod runner {
         profile: usize,
         workers: usize,
         trust: bool,
+        cancel: Option<&CancelFile>,
     ) -> Result<Vec<OsString>, String> {
         if job == Job::Doctor {
             return Ok(vec!["doctor".into(), "--json".into()]);
@@ -131,7 +215,11 @@ mod runner {
             p.into(),
         ];
         if job == Job::Build {
-            a.push("--trusted".into())
+            a.push("--trusted".into());
+            if let Some(cancel) = cancel {
+                a.push("--cancel-file".into());
+                a.push(cancel.path.as_os_str().to_owned());
+            }
         }
         if workers >= WORKERS.len() {
             return Err("Geçersiz işçi sayısı.".into());
@@ -149,18 +237,23 @@ mod runner {
         message: String,
         #[serde(default)]
         outputs: Vec<PathBuf>,
+        elapsed_ms: Option<u64>,
     }
 
     #[derive(Default)]
     struct Summary {
         outputs: Option<Vec<PathBuf>>,
         error: Option<String>,
+        canceled: bool,
     }
 
     impl Summary {
         fn record(&mut self, row: Record) -> String {
             match row.kind.as_str() {
                 "result" => {
+                    if self.canceled {
+                        return "İptal edilen işin çıktısı gösterilmedi.".into();
+                    }
                     if self.outputs.is_some()
                         || row.outputs.is_empty()
                         || row.outputs.iter().any(|path| !local_path(path))
@@ -170,13 +263,28 @@ mod runner {
                         );
                         return "Çıktı listesi doğrulanamadı.".into();
                     }
-                    let mut line = row.message;
-                    for output in &row.outputs {
-                        line.push_str(&format!("\nÇıktı: {}", output.display()));
-                    }
                     self.outputs = Some(row.outputs);
-                    line
+                    if row.message.trim().is_empty() {
+                        "Çıktı doğrulanıyor…".into()
+                    } else {
+                        row.message
+                    }
                 }
+                "canceled" => {
+                    self.canceled = true;
+                    self.outputs = None;
+                    row.message
+                }
+                "timing" => match row.elapsed_ms {
+                    Some(ms) if ms < 1000 => format!("Süre  |  {}: {ms} ms", row.message),
+                    Some(ms) => format!(
+                        "Süre  |  {}: {},{:02} sn",
+                        row.message,
+                        ms / 1000,
+                        (ms % 1000) / 10
+                    ),
+                    None => row.message,
+                },
                 "error" => {
                     let m = row.message;
                     let tip = if m.contains("Birden fazla proje") {
@@ -195,9 +303,16 @@ mod runner {
         fn finish(
             self,
             success: bool,
+            code: Option<i32>,
             build: bool,
             status: impl std::fmt::Display,
-        ) -> Result<Vec<PathBuf>, String> {
+        ) -> Result<Completion, String> {
+            if self.canceled {
+                if build && code == Some(130) && !success {
+                    return Ok(Completion::Canceled);
+                }
+                return Err("İptal durumu doğrulanamadı. Çıktı yayımlanmadı.".into());
+            }
             if let Some(error) = self.error {
                 return Err(error);
             }
@@ -205,11 +320,11 @@ mod runner {
                 return Err(format!("İşlem başarısız ({status}). Ayrıntılar yukarıda."));
             }
             if build {
-                self.outputs.ok_or_else(|| {
+                self.outputs.map(Completion::Finished).ok_or_else(|| {
                     "Çıktı doğrulanamadı. tezgah.exe ile masaüstü sürümü aynı olmalı.".into()
                 })
             } else {
-                Ok(Vec::new())
+                Ok(Completion::Finished(Vec::new()))
             }
         }
     }
@@ -270,7 +385,7 @@ mod runner {
         exe: PathBuf,
         args: Vec<OsString>,
         tx: SyncSender<Event>,
-    ) -> Result<Vec<PathBuf>, String> {
+    ) -> Result<Completion, String> {
         let build = args.first().is_some_and(|a| a == "build");
         let mut cmd = Command::new(&exe);
         cmd.args(args)
@@ -296,7 +411,7 @@ mod runner {
             .map_err(|_| "Günlük okuma iş parçacığı sonlandı.")?;
         let report = out.map_err(|e| format!("Günlük okunamadı: {e}"))?;
         err.map_err(|e| format!("Hata günlüğü okunamadı: {e}"))?;
-        report.finish(status.success(), build, status)
+        report.finish(status.success(), status.code(), build, status)
     }
 
     #[cfg(test)]
@@ -331,15 +446,23 @@ mod runner {
         fn successful_exit_and_structured_result_are_both_required() {
             let (record, paths) = example();
             let (ok, lines) = parse(&record, true);
-            assert_eq!(ok.finish(true, true, 0).unwrap(), paths);
-            assert!(lines[0].contains("\r\nÇıktı: "));
-            assert!(lines[0].contains("ödev & not.exe"));
-            assert!(parse(&record, true).0.finish(false, true, 1).is_err());
-            assert!(parse("", true).0.finish(true, true, 0).is_err());
-            assert!(parse("", true).0.finish(true, false, 0).unwrap().is_empty());
+            assert_eq!(
+                ok.finish(true, Some(0), true, 0).unwrap(),
+                Completion::Finished(paths)
+            );
+            assert_eq!(lines, vec!["Hazır"]);
+            assert!(parse(&record, true)
+                .0
+                .finish(false, Some(1), true, 1)
+                .is_err());
+            assert!(parse("", true).0.finish(true, Some(0), true, 0).is_err());
+            assert_eq!(
+                parse("", true).0.finish(true, Some(0), false, 0).unwrap(),
+                Completion::Finished(vec![])
+            );
             assert!(parse(&format!("{record}\n{record}\n"), true)
                 .0
-                .finish(true, true, 0)
+                .finish(true, Some(0), true, 0)
                 .is_err());
         }
 
@@ -350,7 +473,7 @@ mod runner {
             for (line, structured) in [(&record, false), (&fake, true)] {
                 let (summary, lines) = parse(line, structured);
                 assert_eq!(lines, vec![record.clone()]);
-                assert!(summary.finish(true, true, 0).is_err());
+                assert!(summary.finish(true, Some(0), true, 0).is_err());
             }
         }
 
@@ -364,12 +487,15 @@ mod runner {
                 "a\nb",
             ] {
                 let row = json!({"kind":"result","message":"tamam","outputs":[p]}).to_string();
-                assert!(parse(&row, true).0.finish(true, true, 0).is_err());
+                assert!(parse(&row, true).0.finish(true, Some(0), true, 0).is_err());
             }
             let row = json!({"kind":"error","message":"Birden fazla proje bulundu"}).to_string();
             let (error, logs) = parse(&row, true);
             assert_eq!(logs, vec!["Birden fazla proje bulundu"]);
-            assert!(error.finish(false, true, 1).unwrap_err().contains("Ctrl+P"));
+            assert!(error
+                .finish(false, Some(1), true, 1)
+                .unwrap_err()
+                .contains("Ctrl+P"));
         }
 
         #[test]
@@ -381,10 +507,89 @@ mod runner {
                 "ğ".repeat(MAX_UPDATE)
             );
             let (summary, lines) = parse(&row, true);
-            assert!(summary.finish(true, true, 0).is_err());
+            assert!(summary.finish(true, Some(0), true, 0).is_err());
             assert_eq!(lines.len(), 2);
             assert!(lines[0].contains("atlandı"));
             assert!(lines[1].len() < MAX_UPDATE + 64);
+        }
+
+        #[test]
+        fn cancellation_requires_the_terminal_record_and_exit_status() {
+            let (result, _) = example();
+            let end = json!({"kind":"canceled","message":"Derleme durduruldu"}).to_string();
+            let data = format!("{result}\n{end}\n{result}\n");
+            let (summary, lines) = parse(&data, true);
+            assert!(summary.outputs.is_none());
+            assert_eq!(
+                summary.finish(false, Some(130), true, 130),
+                Ok(Completion::Canceled)
+            );
+            assert!(lines[1].contains("Derleme durduruldu"));
+            assert!(lines.iter().all(|line| !line.contains(".exe")));
+            assert!(parse(&end, true).0.finish(true, Some(0), true, 0).is_err());
+            assert!(parse(&end, true)
+                .0
+                .finish(false, Some(130), false, 130)
+                .is_err());
+            assert!(parse("", true)
+                .0
+                .finish(false, Some(130), true, 130)
+                .is_err());
+            assert!(parse(&end, false)
+                .0
+                .finish(false, Some(130), true, 130)
+                .is_err());
+        }
+
+        #[test]
+        fn timings_read_structured_milliseconds_only() {
+            let short = json!({"kind":"timing","message":"Girdi denetimi","elapsed_ms":73});
+            let long =
+                json!({"kind":"timing","message":"Paketleme","elapsed_ms":1452,"stage":"pack"});
+            let log = json!({"kind":"log","message":short.to_string()});
+            let input = format!("{short}\n{long}\n{log}\n");
+            let (result, lines) = parse(&input, true);
+            assert_eq!(lines[0], "Süre  |  Girdi denetimi: 73 ms");
+            assert_eq!(lines[1], "Süre  |  Paketleme: 1,45 sn");
+            assert_eq!(lines[2], short.to_string());
+            assert!(result.finish(true, Some(0), true, 0).is_err());
+        }
+
+        #[test]
+        fn stop_token_is_isolated_one_shot_and_removed_after_job() {
+            let mut first = CancelFile::reserve().unwrap();
+            let other = CancelFile::reserve().unwrap();
+            let path = first.path.clone();
+            let dir = first.dir.clone();
+            assert_ne!(first.path, other.path);
+            assert!(!path.exists());
+            assert!(!first.pending());
+            assert!(first.request().is_ok());
+            assert!(first.pending());
+            assert_eq!(path.metadata().unwrap().len(), 0);
+            assert!(!other.path.exists());
+            assert!(first.request().is_ok());
+            drop(first);
+            assert!(!path.exists());
+            assert!(!dir.exists());
+            assert!(other.dir.is_dir());
+        }
+
+        #[test]
+        fn only_a_confirmed_build_receives_its_token_argument() {
+            let cancel = CancelFile::reserve().unwrap();
+            let path = Path::new(r"C:\Benim Projem");
+            let args = arguments(Job::Build, path, 0, 0, true, Some(&cancel)).unwrap();
+            let i = args.iter().position(|a| a == "--cancel-file").unwrap();
+            assert_eq!(args[i + 1], cancel.path.as_os_str());
+            assert!(!cancel.path.exists());
+            assert!(arguments(Job::Build, path, 0, 0, false, Some(&cancel)).is_err());
+            for job in [Job::Plan, Job::Doctor] {
+                assert!(!arguments(job, path, 0, 0, false, Some(&cancel))
+                    .unwrap()
+                    .iter()
+                    .any(|a| a == "--cancel-file"));
+            }
         }
 
         #[test]
@@ -641,6 +846,7 @@ mod gui {
     const STATUS_LABEL: i32 = 114;
     const JOBS_LABEL: i32 = 115;
     const JOBS: i32 = 116;
+    const STOP: i32 = 117;
     const INK: u32 = 0x292821;
     const MUTED: u32 = 0x696960;
     const TEAL: u32 = 0x655007;
@@ -659,6 +865,12 @@ mod gui {
         job: Job,
         label: &'static str,
         seconds: u64,
+        cancel: Option<CancelFile>,
+    }
+    impl Running {
+        fn pending(&self) -> bool {
+            self.cancel.as_ref().is_some_and(CancelFile::pending)
+        }
     }
     thread_local! {
     static SCALE:Cell<i32>=const{Cell::new(96)};
@@ -746,6 +958,12 @@ mod gui {
         for id in [PLAN, BUILD] {
             EnableWindow(GetDlgItem(h, id), ready as i32);
         }
+        let stop = TASK.with(|t| {
+            t.borrow()
+                .as_ref()
+                .is_some_and(|j| j.cancel.is_some() && !j.pending())
+        });
+        EnableWindow(GetDlgItem(h, STOP), stop as i32);
         let count = OUTPUTS.with(|paths| paths.borrow().len());
         let button = GetDlgItem(h, REVEAL);
         EnableWindow(button, (!busy() && count > 0) as i32);
@@ -1012,7 +1230,18 @@ mod gui {
         } else {
             false
         };
-        let args = match arguments(job, &selected, profile, jobs, trusted) {
+        let cancel = if job == Job::Build {
+            match CancelFile::reserve() {
+                Ok(cancel) => Some(cancel),
+                Err(e) => {
+                    popup(h, &format!("Durdurma denetimi kurulamadı: {e}. Windows geçici klasörünün erişimini denetleyin."));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let args = match arguments(job, &selected, profile, jobs, trusted, cancel.as_ref()) {
             Ok(v) => v,
             Err(e) => {
                 popup(h, &e);
@@ -1048,6 +1277,7 @@ mod gui {
                 job,
                 label: name,
                 seconds: 0,
+                cancel,
             })
         });
         SetFocus(GetDlgItem(h, LOG));
@@ -1064,6 +1294,36 @@ mod gui {
                 let _ = tx.send(Event::Done(result));
             });
     }
+    unsafe fn stop(h: H) {
+        // The pending state is only set when the signal file is written.
+        // Leave it set until the child confirms its actual terminal status.
+        let outcome = TASK.with(|t| {
+            let mut t = t.borrow_mut();
+            let cancel = t.as_mut()?.cancel.as_mut()?;
+            if cancel.pending() {
+                return None;
+            }
+            Some(cancel.request())
+        });
+        match outcome {
+            Some(Ok(())) => {
+                if GetFocus() == GetDlgItem(h, STOP) {
+                    SetFocus(GetDlgItem(h, LOG));
+                }
+                update_actions(h);
+                log(
+                    h,
+                    "\r\nDurdurma isteği gönderildi; çalışan adımın sonlanması bekleniyor.\r\n",
+                );
+                status(h, "Durduruluyor…".into(), false);
+            }
+            Some(Err(e)) => popup(
+                h,
+                &format!("Durdurma isteği yazılamadı: {e}. İşlem hâlâ sürüyor."),
+            ),
+            None => {}
+        }
+    }
     unsafe fn tick(h: H) {
         let mut chunk = String::new();
         let mut done = None;
@@ -1076,7 +1336,11 @@ mod gui {
                     job.seconds = seconds;
                     elapsed = Some(format!(
                         "{}   /   {:02}:{:02}",
-                        job.label,
+                        if job.pending() {
+                            "Durduruluyor"
+                        } else {
+                            job.label
+                        },
                         seconds / 60,
                         seconds % 60
                     ));
@@ -1097,7 +1361,12 @@ mod gui {
                             Err("Çalışan süreçten sonuç alınamadı.".into())
                         }
                     };
-                    done = Some((result, job.start.elapsed().as_secs_f32(), job.job));
+                    done = Some((
+                        result,
+                        job.start.elapsed().as_secs_f32(),
+                        job.job,
+                        job.pending(),
+                    ));
                     break;
                 }
             }
@@ -1108,36 +1377,44 @@ mod gui {
         if let Some(msg) = elapsed {
             status(h, msg, false)
         }
-        if let Some((res, sec, job)) = done {
+        if let Some((res, sec, job, pending)) = done {
             KillTimer(h, 1);
             TASK.with(|v| *v.borrow_mut() = None);
             BUSY.with(|v| v.set(false));
             for id in BUTTONS {
                 EnableWindow(GetDlgItem(h, id), 1);
             }
-            let bad = res.is_err();
-            let name = match res {
-                Ok(files) => {
+            let (name, bad, focus) = match res {
+                Ok(Completion::Finished(files)) => {
+                    if pending {
+                        log(h, "\r\nDerleme durdurma isteğinden önce tamamlandı.\r\n");
+                    }
+                    for file in &files {
+                        log(h, &format!("Çıktı: {}\r\n", file.display()));
+                    }
                     OUTPUTS.with(|paths| *paths.borrow_mut() = files);
                     match job {
-                        Job::Build => "Derleme tamamlandı",
-                        Job::Plan => "Plan hazır",
-                        Job::Doctor => "Denetim tamamlandı",
+                        Job::Build => ("Derleme tamamlandı", false, REVEAL),
+                        Job::Plan => ("Plan hazır", false, BUILD),
+                        Job::Doctor => ("Denetim tamamlandı", false, DOCTOR),
                     }
+                }
+                Ok(Completion::Canceled) => {
+                    clear_outputs(h);
+                    log(h, "\r\nBu çalıştırma için yeni çıktı yayımlanmadı.\r\n");
+                    ("Derleme durduruldu", false, BUILD)
                 }
                 Err(e) => {
                     log(h, &format!("\r\n{e}\r\n"));
-                    "İşlem başarısız"
+                    (
+                        "İşlem başarısız",
+                        true,
+                        if job == Job::Doctor { DOCTOR } else { PLAN },
+                    )
                 }
             };
             update_actions(h);
             status(h, format!("{name}   /   {sec:.2} sn"), bad);
-            let focus = match (job, bad) {
-                (Job::Build, false) => REVEAL,
-                (Job::Plan, false) => BUILD,
-                (Job::Doctor, _) => DOCTOR,
-                _ => PLAN,
-            };
             SetFocus(GetDlgItem(h, focus));
         }
     }
@@ -1231,13 +1508,9 @@ mod gui {
         place(LOG_LABEL, dp(28), 259, dp(160), dp(30));
         place(STATUS_LABEL, dp(190), 259, w - dp(218), dp(30));
         place(LOG, dp(43), 304, w - dp(86), b - dp(372));
-        place(
-            REVEAL,
-            w - dp(190),
-            (b * 96 / SCALE.with(|x| x.get())) - 46,
-            dp(162),
-            dp(36),
-        );
+        let footer = (b * 96 / SCALE.with(|x| x.get())) - 46;
+        place(STOP, w - dp(294), footer, dp(94), dp(36));
+        place(REVEAL, w - dp(190), footer, dp(162), dp(36));
         InvalidateRect(h, null(), 0);
     }
     unsafe fn paint(h: H) {
@@ -1286,8 +1559,8 @@ mod gui {
             dc,
             0,
             MUTED,
-            rect(dp(29), b - dp(46), w - dp(230), dp(36)),
-            "Ctrl+L   Yol      Ctrl+P   Plan      F5   Derle      Ctrl+E   Çıktı",
+            rect(dp(29), b - dp(46), w - dp(331), dp(36)),
+            "Ctrl+P   Plan   ·   F5   Derle   ·   F8   Durdur",
             0,
         );
         EndPaint(h, &p);
@@ -1329,11 +1602,12 @@ mod gui {
                 label(h, STATUS_LABEL, "Hazır", 2 | 0x80, 1);
                 label(h, LOG_LABEL, "İŞLEM &GÜNLÜĞÜ", 0, 4);
                 let out = control(h, "EDIT", LOG,
-                    "Dosya Gezgini’nden kopyalayıp Ctrl+V ile yapıştırın veya buraya sürükleyin.\r\n\r\nPlanı gör   Proje kodunu çalıştırmadan komutları inceler.\r\nDerle       Onayınızdan sonra projeyi çalıştırıp paketler.\r\nParalel iş  Cargo, CMake ve Gradle için işçi sayısını belirler.\r\n\r\nYalnızca güvendiğiniz kaynakları derleyin.",
+                    "Dosya Gezgini’nden kopyalayıp Ctrl+V ile yapıştırın veya buraya sürükleyin.\r\n\r\nPlanı gör   Proje kodunu çalıştırmadan komutları inceler.\r\nDerle       Onayınızdan sonra projeyi çalıştırıp paketler.\r\nDurdur      Yalnızca bu penceredeki derlemeyi durdurur.\r\nParalel iş  Cargo, CMake ve Gradle için işçi sayısını belirler.\r\n\r\nYalnızca güvendiğiniz kaynakları derleyin.",
                     0x00200844, 3);
+                control(h, "BUTTON", STOP, "D&urdur", 0xb, 1);
                 control(h, "BUTTON", REVEAL, "Çıktıyı göster", 0xb, 1);
                 SendMessageW(out, 0xc5, 400000, 0);
-                if (PATH..=JOBS).any(|id| GetDlgItem(h, id) == 0) {
+                if (PATH..=STOP).any(|id| GetDlgItem(h, id) == 0) {
                     return -1;
                 }
                 update_actions(h);
@@ -1397,7 +1671,9 @@ mod gui {
             }
             0x111 => {
                 let id = (w & 0xffff) as i32;
-                if w >> 16 == 0 && !busy() {
+                if w >> 16 == 0 && id == STOP {
+                    stop(h);
+                } else if w >> 16 == 0 && !busy() {
                     match id {
                         DIR => folder(h),
                         PASTE => paste(h),
@@ -1428,7 +1704,19 @@ mod gui {
                 0
             }
             0x10 if busy() => {
-                popup(h, "İşlem sürüyor. Çıkmadan önce bitmesini bekleyin.");
+                let can_stop = TASK.with(|t| {
+                    t.borrow()
+                        .as_ref()
+                        .is_some_and(|j| j.cancel.is_some() && !j.pending())
+                });
+                popup(
+                    h,
+                    if can_stop {
+                        "Derleme sürüyor. Çıkmadan önce Durdur’a basın veya bitmesini bekleyin."
+                    } else {
+                        "İşlem sürüyor. Çıkmadan önce bitmesini bekleyin."
+                    },
+                );
                 0
             }
             2 => {
@@ -1452,8 +1740,16 @@ mod gui {
             SendMessageW(focus, 0xb1, 0, -1);
             return true;
         }
-        if busy()
-            || (msg.l & (1 << 30)) != 0
+        if busy() {
+            let cancel_click =
+                (msg.w == 0x77 && !ctrl) || (msg.w == 0x0d && focus == GetDlgItem(h, STOP));
+            if cancel_click && (msg.l & (1 << 30)) == 0 {
+                stop(h);
+                return true;
+            }
+            return false;
+        }
+        if (msg.l & (1 << 30)) != 0
             || SendMessageW(combo, 0x157, 0, 0) != 0
             || SendMessageW(jobs, 0x157, 0, 0) != 0
         {
@@ -1609,21 +1905,21 @@ mod tests {
     #[test]
     fn trust_only_for_confirmed_build() {
         let dir = Path::new("D:\\Mavi Proje\\Ödev & iş.zip");
-        assert!(arguments(Job::Build, dir, 0, 0, false).is_err());
-        assert!(arguments(Job::Plan, dir, 100, 0, false).is_err());
+        assert!(arguments(Job::Build, dir, 0, 0, false, None).is_err());
+        assert!(arguments(Job::Plan, dir, 100, 0, false, None).is_err());
         for p in 0..PROFILES.len() {
-            let a = arguments(Job::Build, dir, p, 0, true).unwrap();
+            let a = arguments(Job::Build, dir, p, 0, true, None).unwrap();
             assert_eq!(a[2], dir.as_os_str());
             assert_eq!(a[4], PROFILES[p].0);
             assert_eq!(a[6], "--json");
             assert_eq!(a[5], "--trusted");
-            assert!(!arguments(Job::Plan, dir, p, 0, false)
+            assert!(!arguments(Job::Plan, dir, p, 0, false, None)
                 .unwrap()
                 .iter()
                 .any(|s| s == "--trusted"));
         }
         assert_eq!(
-            arguments(Job::Doctor, Path::new(""), 0, 0, false)
+            arguments(Job::Doctor, Path::new(""), 0, 0, false, None)
                 .unwrap()
                 .len(),
             2
@@ -1633,18 +1929,18 @@ mod tests {
     fn parallelism_is_explicit_and_never_added_to_doctor() {
         let dir = Path::new("D:\\Proje");
         for job in [Job::Plan, Job::Build] {
-            assert!(!arguments(job, dir, 0, 0, true)
+            assert!(!arguments(job, dir, 0, 0, true, None)
                 .unwrap()
                 .iter()
                 .any(|arg| arg == "--jobs"));
-            assert!(arguments(job, dir, 0, WORKERS.len(), true).is_err());
+            assert!(arguments(job, dir, 0, WORKERS.len(), true, None).is_err());
             for workers in [1, 2] {
-                let a = arguments(job, dir, 0, workers, true).unwrap();
+                let a = arguments(job, dir, 0, workers, true, None).unwrap();
                 let i = a.iter().position(|arg| arg == "--jobs").unwrap();
                 assert_eq!(a[i + 1].to_str().unwrap(), workers.to_string());
             }
         }
-        let args = arguments(Job::Doctor, dir, 0, 2, true).unwrap();
+        let args = arguments(Job::Doctor, dir, 0, 2, true, None).unwrap();
         assert_eq!(args, ["doctor", "--json"]);
     }
     #[test]

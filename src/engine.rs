@@ -1,7 +1,7 @@
 use crate::{
     native_path,
     profile::{contained, relative, Plan, Step, Target},
-    AppResult, Reporter,
+    AppResult, BuildResult, BuildStop, Reporter,
 };
 use serde_json::{json, Value};
 use std::{
@@ -12,8 +12,48 @@ use std::{
     process::{Command, Stdio},
     sync::mpsc,
     thread,
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
+
+pub struct CancelToken(Option<PathBuf>);
+
+impl CancelToken {
+    pub fn new(path: Option<&Path>) -> AppResult<Self> {
+        let Some(path) = path else {
+            return Ok(Self(None));
+        };
+        let name = path
+            .file_name()
+            .ok_or("İptal yolu bir dosya adı içermeli.")?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let dir = native_path(
+            parent
+                .canonicalize()
+                .map_err(|e| format!("İptal dizini açılamadı: {e}"))?,
+        );
+        if !dir.is_dir() {
+            return Err("İptal üst yolu bir dizin olmalı.".into());
+        }
+        Ok(Self(Some(dir.join(name))))
+    }
+
+    pub fn checkpoint(&self) -> BuildResult<()> {
+        let Some(p) = &self.0 else { return Ok(()) };
+        match p.symlink_metadata() {
+            Ok(m) if m.is_file() && m.len() == 0 => Err(BuildStop::Canceled),
+            Ok(_) => Err("Geçersiz iptal işareti: bağlantı olmayan boş bir dosya gerekli.".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("İptal dosyası denetlenemedi: {e}").into()),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.0.is_some()
+    }
+}
 
 fn read_pipe(
     pipe: impl Read + Send + 'static,
@@ -55,10 +95,68 @@ fn invoke(
     step: &Step,
     target: &Target,
     e: &mut Evidence,
+    cancel: &CancelToken,
     r: Reporter,
-) -> AppResult<()> {
+) -> BuildResult<()> {
+    cancel.checkpoint()?;
+    let started = Instant::now();
+    let stage = step_stage(step, target);
+    // Early I/O and tool failures still emit a timing event, but never a result.
+    let result = invoke_inner(root, step, target, e, cancel, r);
+    let state = match &result {
+        Ok(()) => "tamamlandı",
+        Err(BuildStop::Canceled) => "iptal edildi",
+        Err(_) => "başarısız",
+    };
+    r.timing(
+        stage,
+        &format!(
+            "{stage} • {} • {state}",
+            step.program
+                .file_name()
+                .unwrap_or(step.program.as_os_str())
+                .to_string_lossy()
+        ),
+        started.elapsed().as_millis(),
+    );
+    result
+}
+
+fn step_stage(step: &Step, target: &Target) -> &'static str {
+    match target {
+        Target::CMake { .. } if step.args.first().is_some_and(|s| s == "-S") => {
+            "CMake yapılandırma"
+        }
+        Target::CMake { .. } => "CMake derleme",
+        Target::Cargo => "Cargo derleme",
+        Target::Python { .. } if step.args.iter().any(|s| s == "-I") => "Python sözdizimi",
+        Target::Python { .. } => "Python paketleme",
+        Target::Sea { .. } if step.args.first().is_some_and(|s| s == "--check") => "Node sözdizimi",
+        Target::Sea { .. } if step.args.first().is_some_and(|s| s == "--build-sea") => {
+            "Node paketleme"
+        }
+        Target::Sea { .. } => "Node birleştirme",
+        Target::Android { .. } => "Gradle paketleme",
+        Target::Custom(_) => "Özel derleme",
+    }
+}
+
+fn invoke_inner(
+    root: &Path,
+    step: &Step,
+    target: &Target,
+    e: &mut Evidence,
+    cancel: &CancelToken,
+    r: Reporter,
+) -> BuildResult<()> {
+    #[cfg(windows)]
+    let mut command = if cancel.enabled() {
+        win_tree::gated_command(&step.program)?
+    } else {
+        Command::new(&step.program)
+    };
+    #[cfg(not(windows))]
     let mut command = Command::new(&step.program);
-    let mut diagnosis = None;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -66,12 +164,52 @@ fn invoke(
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
         command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     }
+    #[cfg(unix)]
+    if cancel.enabled() {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0); // std uses setpgid before exec, no after-spawn race.
+    }
     command
         .current_dir(root)
         .args(&step.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if matches!(target, Target::Android { .. }) && cancel.enabled() {
+        // Do not reuse an unrelated Gradle daemon outside the owned process tree.
+        command.arg("--no-daemon");
+    }
+    #[cfg(windows)]
+    let job = if cancel.enabled() {
+        command.stdin(Stdio::piped());
+        Some(win_tree::Job::new()?)
+    } else {
+        None
+    };
+    #[cfg(not(any(unix, windows)))]
+    if cancel.enabled() {
+        return Err("Bu platform güvenli derleme iptalini desteklemiyor.".into());
+    }
+    if matches!(target, Target::CMake { ccache: true, .. }) {
+        // Do not inherit environment variables or user/system configuration
+        // that might select a remote cache. Do preserve compiler toolchain env.
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("CCACHE_")
+            {
+                command.env_remove(key);
+            }
+        }
+        let dir = root.join(".tezgah/ccache");
+        command
+            .env("CCACHE_DIR", &dir)
+            .env("CCACHE_CONFIGPATH", dir.join("tezgah-local.conf"))
+            .env("CCACHE_REMOTE_STORAGE", "")
+            .env("CCACHE_MAXSIZE", "1G");
+    }
+    let mut diagnosis = None;
     if matches!(target, Target::Python { .. }) {
         command.env("PYTHONUTF8", "1");
     }
@@ -84,10 +222,45 @@ fn invoke(
             step.program.display()
         )
     })?;
+    #[cfg(windows)]
+    if let Some(ref job) = job {
+        job.release(&mut child)?;
+    }
     let (tx, rx) = mpsc::sync_channel(128);
     let out = read_pipe(child.stdout.take().expect("stdout"), true, tx.clone());
     let err = read_pipe(child.stderr.take().expect("stderr"), false, tx);
-    for (is_out, line) in rx {
+    let poll = Duration::from_millis(80);
+    let mut next_poll = Instant::now();
+    let check = |cancel: &CancelToken, child: &mut std::process::Child| {
+        cancel.checkpoint().map_err(|e| {
+            #[cfg(unix)]
+            stop_group(child);
+            #[cfg(windows)]
+            if let Some(ref job) = job {
+                job.terminate();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            e
+        })
+    };
+    loop {
+        let (is_out, line) = if cancel.enabled() {
+            if Instant::now() >= next_poll {
+                check(cancel, &mut child)?;
+                next_poll = Instant::now() + poll;
+            }
+            match rx.recv_timeout(next_poll.saturating_duration_since(Instant::now())) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(msg) => msg,
+                Err(_) => break,
+            }
+        };
         if is_out && matches!(target, Target::Cargo) {
             if let Ok(v) = serde_json::from_str::<Value>(&line) {
                 if v["reason"] == "compiler-artifact"
@@ -150,7 +323,18 @@ fn invoke(
     }
     let _ = out.join();
     let _ = err.join();
-    let exit = child.wait().map_err(|e| e.to_string())?;
+    let exit = if cancel.enabled() {
+        loop {
+            check(cancel, &mut child)?;
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                break status;
+            }
+            thread::sleep(poll);
+        }
+    } else {
+        child.wait().map_err(|e| e.to_string())?
+    };
+    cancel.checkpoint()?;
     if !exit.success() {
         let hint = match target {
             Target::CMake {..} if step.args.first().is_some_and(|a|a=="-S") => {
@@ -175,7 +359,8 @@ fn invoke(
         return Err(format!(
             "{} başarısız ({exit}).{detail} {hint}",
             step.program.display()
-        ));
+        )
+        .into());
     }
     Ok(())
 }
@@ -283,7 +468,13 @@ fn build_lock(root: &Path) -> AppResult<File> {
     Ok(f)
 }
 
-pub fn execute(root: &Path, plan: &Plan, r: Reporter) -> AppResult<Vec<PathBuf>> {
+pub fn execute(
+    root: &Path,
+    plan: &Plan,
+    cancel: &CancelToken,
+    r: Reporter,
+) -> BuildResult<Vec<PathBuf>> {
+    cancel.checkpoint()?;
     // Lock through output validation: two overlapping builds must not certify each other's files.
     let _guard = build_lock(root)?;
     let mut before = std::collections::HashMap::new();
@@ -317,15 +508,15 @@ pub fn execute(root: &Path, plan: &Plan, r: Reporter) -> AppResult<Vec<PathBuf>>
                     .map_err(|e| format!("SEA ayarı yazılamadı: {e}"))?;
             }
         }
-        Target::CMake { bin, run_id } => {
-            return cmake::build(root, plan, bin.as_deref(), run_id, r)
-        }
+        Target::CMake { .. } => return cmake::build(root, plan, cancel, r),
         Target::Cargo => {}
     }
     let mut e = Evidence::default();
     for step in &plan.steps {
-        invoke(root, step, &plan.target, &mut e, r)?;
+        invoke(root, step, &plan.target, &mut e, cancel, r)?;
     }
+    cancel.checkpoint()?;
+    let validation = Instant::now();
     let outputs = match &plan.target {
         Target::CMake { .. } => unreachable!("CMake uses target-specific execution"),
         Target::Cargo => e.bins.into_iter().collect::<Vec<_>>(),
@@ -344,7 +535,8 @@ pub fn execute(root: &Path, plan: &Plan, r: Reporter) -> AppResult<Vec<PathBuf>>
             return Err(format!(
                 "Eski çıktı değişmemiş: {}. Yeni sonuç olarak sunulmadı.",
                 p.display()
-            ));
+            )
+            .into());
         }
         validate(
             p,
@@ -360,6 +552,12 @@ pub fn execute(root: &Path, plan: &Plan, r: Reporter) -> AppResult<Vec<PathBuf>>
             ),
         );
     }
+    cancel.checkpoint()?;
+    r.timing(
+        "verify",
+        "Çıktılar doğrulandı",
+        validation.elapsed().as_millis(),
+    );
     Ok(outputs)
 }
 
@@ -373,7 +571,7 @@ mod cmake {
     use std::io::Write;
     use std::path::Component;
 
-    const API: &str = ".tezgah/cmake/.cmake/api/v1";
+    const API: &str = ".cmake/api/v1";
     const QUERY: &str = "client-tezgah";
     const MISSING: &str = "Bu derlemeye ait CMake File API yanıtı yok. CMake 3.15+ ve Release yapılandırması gerekli.";
     #[derive(Debug, PartialEq)]
@@ -382,9 +580,12 @@ mod cmake {
         artifact: PathBuf,
     }
 
-    fn query(root: &Path, run_id: &str) -> AppResult<()> {
+    fn query(root: &Path, build: &Path, run_id: &str) -> AppResult<()> {
         let mut dir = root.to_owned();
-        for part in Path::new(API)
+        let query = build.join(API);
+        for part in query
+            .strip_prefix(root)
+            .map_err(|_| MISSING)?
             .iter()
             .chain([std::ffi::OsStr::new("query"), std::ffi::OsStr::new(QUERY)])
         {
@@ -403,10 +604,14 @@ mod cmake {
 
     // Publish metadata only when completely written. Never truncate or follow a pre-existing file.
     fn write_state(path: &Path, run_id: &str, value: &Value) -> AppResult<()> {
+        write_atomic(path, run_id, value.to_string().as_bytes())
+    }
+
+    fn write_atomic(path: &Path, run_id: &str, bytes: &[u8]) -> AppResult<()> {
         let tmp = path.with_extension(format!("{run_id}.tmp"));
         let write = || -> std::io::Result<()> {
             let mut f = File::create_new(&tmp)?;
-            f.write_all(value.to_string().as_bytes())?;
+            f.write_all(bytes)?;
             f.flush()?;
             drop(f);
             fs::rename(&tmp, path)
@@ -430,9 +635,14 @@ mod cmake {
             .map_err(|e| format!("CMake model kaydı okunamadı ({name}): {e}"))
     }
 
-    fn selected(root: &Path, bin: Option<&str>, run_id: &str) -> AppResult<Application> {
-        let build = root.join(".tezgah/cmake");
-        let reply = contained(root, &root.join(API).join("reply")).map_err(|_| MISSING)?;
+    fn selected(
+        root: &Path,
+        build: &Path,
+        bin: Option<&str>,
+        run_id: &str,
+        ccache: bool,
+    ) -> AppResult<Application> {
+        let reply = contained(root, &build.join(API).join("reply")).map_err(|_| MISSING)?;
         let index = fs::read_dir(&reply)
             .map_err(|_| MISSING)?
             .flatten()
@@ -441,6 +651,17 @@ mod cmake {
             .max()
             .ok_or(MISSING)?;
         let index = read_model(&reply, &index)?;
+        if ccache {
+            let generator = index["cmake"]["generator"]["name"]
+                .as_str()
+                .unwrap_or_default();
+            if !(generator.starts_with("Ninja")
+                || generator.ends_with("Makefiles")
+                || generator == "NMake Makefiles JOM")
+            {
+                return Err(format!("'{generator}' derleyici önbelleği başlatıcısını desteklemiyor. CMake için Ninja/Makefiles seçin veya ccache seçeneğini kaldırın."));
+            }
+        }
         let q = &index["reply"][QUERY]["query.json"];
         let response = &q["responses"][0];
         if q["client"]["id"] != run_id
@@ -526,17 +747,40 @@ mod cmake {
     pub(super) fn build(
         root: &Path,
         plan: &Plan,
-        bin: Option<&str>,
-        run_id: &str,
+        cancel: &CancelToken,
         r: Reporter,
-    ) -> AppResult<Vec<PathBuf>> {
+    ) -> BuildResult<Vec<PathBuf>> {
+        let Target::CMake {
+            bin,
+            run_id,
+            build,
+            ccache,
+        } = &plan.target
+        else {
+            return Err("CMake derleme planı eksik.".into());
+        };
+        let build = root.join(build);
+        let bin = bin.as_deref();
+        let ccache = *ccache;
         let [configure, compile] = plan.steps.as_slice() else {
             return Err("CMake adımları eksik.".into());
         };
-        query(root, run_id)?;
+        query(root, &build, run_id)?;
+        if ccache {
+            let dir = root.join(".tezgah/ccache");
+            fs::create_dir_all(&dir).map_err(|e| format!("ccache dizini oluşturulamadı: {e}"))?;
+            if contained(root, &dir)? != dir || !dir.is_dir() {
+                return Err("ccache dizini bir bağlantı veya geçersiz.".into());
+            }
+            write_atomic(
+                &dir.join("tezgah-local.conf"),
+                run_id,
+                b"# Tezgah: local-only compiler cache\n",
+            )?;
+        }
         let mut evidence = Evidence::default();
-        invoke(root, configure, &plan.target, &mut evidence, r)?;
-        let app = selected(root, bin, run_id)?;
+        invoke(root, configure, &plan.target, &mut evidence, cancel, r)?;
+        let app = selected(root, &build, bin, run_id, ccache)?;
         let mut step = compile.clone();
         if bin.is_none() {
             step.args.extend(["--target".into(), app.name.clone()]);
@@ -547,20 +791,21 @@ mod cmake {
         } else {
             None
         };
-        invoke(root, &step, &plan.target, &mut evidence, r)?;
+        invoke(root, &step, &plan.target, &mut evidence, cancel, r)?;
+        let validation = Instant::now();
         // The build tool can re-run configuration. Never certify a target whose output moved.
-        if selected(root, Some(&app.name), run_id)? != app {
+        if selected(root, &build, Some(&app.name), run_id, ccache)? != app {
             return Err("CMake hedefi derleme sırasında değişti. Yeniden deneyin.".into());
         }
         let out = contained(root, &app.artifact)?;
         validate(&out, true)?;
         let digest = hash(&out)?;
-        let dir = root.join(".tezgah/cmake");
+        let dir = build;
         let key = format!("tezgah-{:x}.json", Sha256::digest(app.name.as_bytes()));
         let receipt = json!({"target":app.name,"artifact":out,"sha256":digest});
         if before.as_ref() == Some(&digest) {
             if !read_model(&dir, &key).is_ok_and(|last| last == receipt) {
-                return Err(format!("Önceki çıktının doğrulama kaydı eksik veya içerik değişmiş. {} dosyasını yedekleyip çıktı klasöründen taşıyın ve yeniden derleyin.",out.display()));
+                return Err(format!("Önceki çıktının doğrulama kaydı eksik veya içerik değişmiş. {} dosyasını yedekleyip çıktı klasöründen taşıyın ve yeniden derleyin.",out.display()).into());
             }
             r.say(
                 "log",
@@ -569,6 +814,193 @@ mod cmake {
         } else {
             write_state(&dir.join(key), run_id, &receipt)?;
         }
+        cancel.checkpoint()?;
+        r.timing(
+            "verify",
+            "CMake uygulaması doğrulandı",
+            validation.elapsed().as_millis(),
+        );
         Ok(vec![out])
+    }
+}
+
+#[cfg(unix)]
+fn stop_group(child: &std::process::Child) {
+    extern "C" {
+        fn kill(pid: std::ffi::c_int, signal: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // The group was created for this child, with pgid == pid. Never signal our
+    // own process group, and don't reap this child before sending the signal.
+    if let Ok(id) = std::ffi::c_int::try_from(child.id()) {
+        if id > 1 {
+            // SAFETY: POSIX kill takes only scalar values; negative PID selects this group.
+            unsafe {
+                kill(-id, 9);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn maybe_run_trampoline() {
+    win_tree::maybe_run_trampoline();
+}
+
+#[cfg(windows)]
+mod win_tree {
+    use crate::AppResult;
+    use std::{
+        ffi::{c_void, OsStr},
+        io::{self, Read, Write},
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
+        path::Path,
+        process::{self, Child, Command, Stdio},
+    };
+
+    const TRAMPOLINE: &str = "__tezgah_job_gate_v1";
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const READY: u8 = 0xd1;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimitInformation {
+        basic: BasicLimitInformation,
+        io_counters: [u64; 6],
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> RawHandle;
+        fn SetInformationJobObject(
+            job: RawHandle,
+            kind: i32,
+            data: *const c_void,
+            size: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+        fn TerminateJobObject(job: RawHandle, status: u32) -> i32;
+    }
+
+    pub struct Job(OwnedHandle);
+    impl Job {
+        pub fn new() -> AppResult<Self> {
+            // SAFETY: null attributes create a private, non-inheritable job handle.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return Err(format!(
+                    "Güvenli iptal için Windows Job Object oluşturulamadı: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            // SAFETY: success transferred sole ownership of a Win32 HANDLE.
+            let job = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
+            let cfg = ExtendedLimitInformation {
+                basic: BasicLimitInformation {
+                    limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            // SAFETY: cfg has the documented JOBOBJECT_EXTENDED_LIMIT_INFORMATION layout.
+            if unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    (&cfg as *const ExtendedLimitInformation).cast(),
+                    std::mem::size_of_val(&cfg) as u32,
+                )
+            } == 0
+            {
+                return Err(format!(
+                    "Windows Job Object yapılandırılamadı: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            Ok(job)
+        }
+
+        pub fn release(&self, child: &mut Child) -> AppResult<()> {
+            // The gate is blocked reading a byte. Assign first, then send the byte.
+            // SAFETY: the borrowed handles stay valid for the duration of the call.
+            if unsafe { AssignProcessToJobObject(self.0.as_raw_handle(), child.as_raw_handle()) }
+                == 0
+            {
+                let err = io::Error::last_os_error();
+                // EOF closes the gate before it can spawn third-party code.
+                drop(child.stdin.take());
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Derleme güvenli iptal alanına alınamadı: {err}. Hiçbir derleyici başlatılmadı."));
+            }
+            let mut gate = child
+                .stdin
+                .take()
+                .ok_or("Derleme iptal bağlantısı açılamadı.")?;
+            gate.write_all(&[READY])
+                .map_err(|e| format!("Derleme iptal bağlantısı başarısız: {e}"))
+        }
+
+        pub fn terminate(&self) {
+            // SAFETY: valid owned handle. Killing the job only affects its own members.
+            let _ = unsafe { TerminateJobObject(self.0.as_raw_handle(), 130) };
+        }
+    }
+
+    pub fn gated_command(program: &Path) -> AppResult<Command> {
+        let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
+        command.arg(TRAMPOLINE).arg(program);
+        Ok(command)
+    }
+
+    pub fn maybe_run_trampoline() {
+        let mut args = std::env::args_os();
+        let _ = args.next();
+        if args.next().as_deref() != Some(OsStr::new(TRAMPOLINE)) {
+            return;
+        }
+        let Some(program) = args.next() else {
+            process::exit(125)
+        };
+        let mut grant = [0u8; 1];
+        if io::stdin().read_exact(&mut grant).is_err() || grant[0] != READY {
+            process::exit(125);
+        }
+        // This runs only after the parent restricted the tree. Avoid leaking the
+        // gate pipe, avoid a new console, and preserve the normal tool argv.
+        use std::os::windows::process::CommandExt;
+        let mut child = Command::new(&program);
+        child
+            .args(args)
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+        match child.status() {
+            Ok(s) => process::exit(s.code().unwrap_or(125)),
+            Err(e) => {
+                eprintln!(
+                    "{} başlatılamadı: {e}. Kurulumu ve PATH ayarını kontrol edin.",
+                    program.to_string_lossy()
+                );
+                process::exit(125);
+            }
+        }
     }
 }

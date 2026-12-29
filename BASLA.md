@@ -1,11 +1,12 @@
-# Tezgâh 0.1.1
+# Tezgâh 0.2.0
 
 Tezgâh, proje türünü algılayan yerel bir derleme ve paketleme yöneticisidir. Kendi derleyicilerini icat etmez; yerelde kurulu araçları çalıştırır. Proje içeriğini sunucuya yüklemez. Derleme aracı kendi bağımlılıklarını indirmeye çalışabilir.
 
 1. Kurulumdan sonra Başlat menüsünden **Tezgâh**’ı aç.
 2. Kaynak klasörünü veya ZIP dosyasını pencereye bırak.
 3. **Otomatik** profilde **Derle**’yi seç. Gerekirse araç denetiminden eksik olanı öğren.
-4. Başarılı derlemede çıktı yolu gösterilir. Hatada asıl araç çıktısı korunur.
+4. Başarılı derlemede çıktı yolu, günlüğünde ise her aşamanın süresi gösterilir.
+5. Gerekirse **Durdur** veya **F8**. İptal tamamlanmadan başarı gösterilmez. Hatada asıl araç çıktısı korunur.
 
 ## Destek
 
@@ -35,3 +36,7 @@ tezgah build --project "C:\Projeler\Ornek" --profile auto --trusted
 Ekonomi seçeneği desteklenen araçların eşzamanlı iş sayısını en çok ikiye düşürür. Tam işlemci veya bellek kısıtlaması değildir.
 
 İlk derleme, bağımlılıkları indirmesi veya yerel önbelleği doldurması gerektiğinde daha uzun sürebilir. Hız proje, araç zinciri, disk ve önceki derlemelere bağlıdır.
+
+### Yerel C/C++ önbelleği (isteğe bağlı)
+
+Mevcut ccache kurulumuyla CMake’in Ninja veya Makefiles üreticisini kullanıyorsan komuta `--compiler-cache ccache` ekleyebilirsin. Önbellek proje klasörünün altında tutulur; Visual Studio üreticisinde bu seçenek yoktur. Windows’ta Ninja kullanan derleyici ortamı ve uygun C/C++ araç zinciri gerekir.

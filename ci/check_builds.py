@@ -24,11 +24,11 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def run_cli(cli, project, operation, *, trusted=False, reject=False):
+def run_cli(cli, project, operation, *, trusted=False, reject=False, extra=(), timings=None):
     args = [cli, operation, "--project", project, "--profile", "auto", "--json"]
     if trusted:
         args.append("--trusted")
-    proc = subprocess.run(args, capture_output=True, timeout=600)
+    proc = subprocess.run([*args, *extra], capture_output=True, timeout=600)
     rows = [json.loads(line) for line in proc.stdout.splitlines()]
     kinds = [event["kind"] for event in rows]
     if reject:
@@ -52,6 +52,13 @@ def run_cli(cli, project, operation, *, trusted=False, reject=False):
         require(output.is_relative_to(project.resolve()), "Örnek proje dışına yazdı.")
     elapsed = result["elapsed_ms"]
     require(isinstance(elapsed, int) and elapsed >= 0, "Süre ölçümü yok.")
+    if timings is not None:
+        for event in rows:
+            if event["kind"] == "timing":
+                phase, duration = event["stage"], event["elapsed_ms"]
+                require(isinstance(phase, str) and isinstance(duration, int) and duration >= 0,
+                        "Derleme aşaması süre kaydı geçersiz.")
+                timings[phase] = duration + timings.get(phase, 0)
     return output, elapsed
 
 

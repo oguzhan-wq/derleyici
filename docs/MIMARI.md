@@ -20,6 +20,10 @@ Tezgâh kaynak dönüştürücü ya da kendine özgü ABI üreten derleyici değ
 
 Aynı kaynak ve yerel önbellek şartlarında soğuk/ılık denemeleri ayrı ölçün. İlk bağımlılık indirmesi, antivirüs, SDK, proje büyüklüğü ve disk erişimi ölçümü etkiler.
 
+## Durdurma ve aşama ölçümü
+
+Masaüstü penceresi, yalnızca o derlemeye ait özel bir iptal işareti gönderir. Windows’ta alt araç, uygulamaya ait bir Job Object içine alındıktan sonra başlar. Linux’ta komut ayrı süreç grubunda yürür. İptalde başarı çıktısı üretilmez; kaynak dosyaları ve önceki başarılı çıktılar silinmez. İptal istenebilen Android derlemelerinde Gradle kalıcı daemon kullanılmaz. Aşama süreleri, alt aracı çalıştırıp çıkışını almaya kadar geçen süredir; ağ veya disk de bu sürenin parçası olabilir.
+
 ## Kaynak bütçesi
 
 Rust, CMake ve Gradle için iş sayısı sınırlanır. Ekonomi seçeneği en çok iki işçi ister; CMake/Cargo/Gradle desteklemediği alt araçlar kendi kurallarını uygulayabilir. Windows alt süreçleri düşük öncelikle başlatılır. Bu mekanizma bilgisayarı hiç yormama veya 10 saniye garantisi vermez.

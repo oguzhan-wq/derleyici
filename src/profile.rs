@@ -26,6 +26,8 @@ pub enum Target {
     CMake {
         bin: Option<String>,
         run_id: String,
+        build: &'static str,
+        ccache: bool,
     },
     Python {
         out: PathBuf,
@@ -197,7 +199,7 @@ fn pick_tool(names: &[&str]) -> PathBuf {
         .find_map(|n| tool(n))
         .unwrap_or_else(|| PathBuf::from(names[0]))
 }
-pub fn make(root: &Path, requested: &str, jobs: usize) -> AppResult<Plan> {
+pub fn make(root: &Path, requested: &str, jobs: usize, ccache: bool) -> AppResult<Plan> {
     let jobs = jobs.to_string();
     let c: Config = if root.join("tezgah.json").exists() {
         read_config(root, "tezgah.json")?
@@ -205,6 +207,9 @@ pub fn make(root: &Path, requested: &str, jobs: usize) -> AppResult<Plan> {
         Config::default()
     };
     let profile = select(root, &c, requested)?;
+    if ccache && profile != "cmake" {
+        return Err("--compiler-cache ccache yalnızca CMake profilinde destekleniyor.".into());
+    }
     let mut steps = vec![];
     let id = format!(
         "{}-{}",
@@ -258,21 +263,35 @@ pub fn make(root: &Path, requested: &str, jobs: usize) -> AppResult<Plan> {
                 identifier(name)?;
             }
             let cmake = pick_tool(&["cmake"]);
-            steps.push(Step::new(
+            let build_dir = if ccache {
+                ".tezgah/cmake-ccache"
+            } else {
+                ".tezgah/cmake"
+            };
+            let mut configure = Step::new(
                 &cmake,
-                &[
-                    "-S",
-                    ".",
-                    "-B",
-                    ".tezgah/cmake",
-                    "-DCMAKE_BUILD_TYPE=Release",
-                ],
-            ));
+                &["-S", ".", "-B", build_dir, "-DCMAKE_BUILD_TYPE=Release"],
+            );
+            if ccache {
+                let exe=tool("ccache").ok_or("ccache PATH üzerinde bulunamadı. Kurulu ccache kullanın veya bu seçeneği kaldırın.")?;
+                let value = exe
+                    .to_str()
+                    .map(|s| s.replace('\\', "/"))
+                    .filter(|s| !s.contains([';', '\n', '\r']))
+                    .ok_or("ccache yolu CMake başlatıcı ayarına uygun değil.")?;
+                configure
+                    .args
+                    .push(format!("-DCMAKE_C_COMPILER_LAUNCHER:FILEPATH={value}"));
+                configure
+                    .args
+                    .push(format!("-DCMAKE_CXX_COMPILER_LAUNCHER:FILEPATH={value}"));
+            }
+            steps.push(configure);
             let mut build = Step::new(
                 cmake,
                 &[
                     "--build",
-                    ".tezgah/cmake",
+                    build_dir,
                     "--config",
                     "Release",
                     "--parallel",
@@ -288,6 +307,8 @@ pub fn make(root: &Path, requested: &str, jobs: usize) -> AppResult<Plan> {
                 Target::CMake {
                     bin: c.bin,
                     run_id: id,
+                    build: build_dir,
+                    ccache,
                 },
             )
         }

@@ -4,7 +4,7 @@ $PSNativeCommandUseErrorActionPreference = $false
 if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
     throw 'Bu kurulum denemesi yalnızca GitHub tarafından barındırılan geçici Windows makinesinde çalışır.'
 }
-$version = '0.1.1'
+$version = '0.2.0'
 $bin = (Resolve-Path 'target/release').Path
 $out = Join-Path $PWD 'teslim'
 $setup = Join-Path $out "Tezgah-$version-Kurulum-x64.exe"

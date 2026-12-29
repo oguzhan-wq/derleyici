@@ -2,6 +2,8 @@
 
 Gerekirse proje kökünde UTF-8 kodlu bir `tezgah.json` oluşturun. Yoksa Tezgâh proje türünü dosya işaretleri üzerinden algılar. Bilinmeyen bir alan varsa plan hata verir; ayar yazım hatalarını sessizce yok saymaz.
 
+Şema: [tezgah.schema.json](tezgah.schema.json) (editörde doğrulama için).
+
 ## Python veya Node
 
 ```json
