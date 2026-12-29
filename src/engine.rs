@@ -541,6 +541,28 @@ fn make_job_dir(root: &Path, path: &Path) -> AppResult<()> {
     fs::create_dir(path).map_err(|e| format!("Yeni çıktı klasörü oluşturulamadı: {e}"))
 }
 
+fn check_batch_cargo_dirs(root: &Path, target: &Path) -> AppResult<()> {
+    let cache = root.join(".tezgah");
+    if target.parent() != Some(cache.as_path()) {
+        return Err("Cargo kuyruk çıktı yolu beklenen proje dizininde değil.".into());
+    }
+    for dir in [cache.as_path(), target, &target.join("release")] {
+        match dir.symlink_metadata() {
+            Ok(metadata) => {
+                if !metadata.is_dir()
+                    || !crate::archive::plain(&metadata)
+                    || contained(root, dir)? != dir
+                {
+                    return Err("Cargo kuyruk çıktı dizini doğrudan bir klasör olmalı; bağlantı kullanmayın.".into());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Cargo kuyruk çıktı dizini denetlenemedi: {e}")),
+        }
+    }
+    Ok(())
+}
+
 // Configured-resource failures must not leave a visible partial output.
 struct PythonResourceRun(Option<PathBuf>);
 impl Drop for PythonResourceRun {
@@ -564,6 +586,14 @@ pub fn execute(
         if !plan.steps.first().is_some_and(|s| s.program.is_absolute()) {
             return Err("Go bulunamadı. Go 1.18+ kurulumu ve PATH ayarını kontrol edin.".into());
         }
+    }
+    if let Target::Cargo {
+        batch_dir: Some(dir),
+        ..
+    } = &plan.target
+    {
+        // Check before build_lock has a chance to create/open .tezgah.
+        check_batch_cargo_dirs(root, dir)?;
     }
     // Lock through output validation: two overlapping builds must not certify each other's files.
     let _guard = build_lock(root)?;
@@ -637,14 +667,30 @@ pub fn execute(
         }
         Target::CMake { .. } => return cmake::build(root, plan, cancel, r),
         Target::Cargo {
+            batch_dir: Some(dir),
+            ..
+        } => {
+            check_batch_cargo_dirs(root, dir)?;
+            match fs::create_dir(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("Cargo kuyruk çıktı dizini açılamadı: {e}").into()),
+            }
+            check_batch_cargo_dirs(root, dir)?;
+        }
+        Target::Cargo {
             quick_dir: Some(dir),
+            ..
         } => {
             fs::create_dir_all(dir).map_err(|e| format!("Hızlı Cargo dizini açılamadı: {e}"))?;
             if contained(root, dir)? != *dir || !dir.is_dir() {
                 return Err("Hızlı Cargo derleme dizini doğrudan bir klasör olmalı.".into());
             }
         }
-        Target::Cargo { quick_dir: None } => {}
+        Target::Cargo {
+            quick_dir: None,
+            batch_dir: None,
+        } => {}
     }
     let mut e = Evidence {
         shared_zip: workspace.shared(),
@@ -734,9 +780,29 @@ pub fn execute(
                     return Err("Python paketi ayrı, doğrudan bir dosya olmalı.".into());
                 }
             }
-            Target::Cargo { quick_dir: None } => {}
+            Target::Cargo {
+                batch_dir: Some(dir),
+                ..
+            } => {
+                let metadata = p
+                    .symlink_metadata()
+                    .map_err(|_| "Cargo kuyruk çıktısı eksik.")?;
+                if !metadata.is_file()
+                    || !crate::archive::plain(&metadata)
+                    || contained(dir, p)? != *p
+                {
+                    return Err(
+                        "Cargo kuyruk çıktısı proje hedefinde doğrudan bir dosya olmalı.".into(),
+                    );
+                }
+            }
+            Target::Cargo {
+                quick_dir: None,
+                batch_dir: None,
+            } => {}
             Target::Cargo {
                 quick_dir: Some(dir),
+                ..
             } => {
                 let real = contained(dir, p)?;
                 if p.parent()

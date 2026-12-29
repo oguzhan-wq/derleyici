@@ -46,7 +46,8 @@ def check(tool):
         for index, outputs in emitted:
             path = Path(outputs[0]).resolve(strict=True)
             name = ("go", "python")[index - 1]
-            require(path.is_relative_to(queue / (name + " proje")), "Unexpected output location")
+            project = (queue / (name + " proje")).resolve(strict=True)
+            require(path.is_relative_to(project), f"Unexpected output location: {path.name} for {project.name}")
             isolated = work / (name + " isolated")
             isolated.mkdir()
             verify_executable(shutil.copy2(path, isolated / ("program" + EXE)))

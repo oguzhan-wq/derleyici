@@ -295,11 +295,20 @@ fn run_with_cancel(
         r.timing("import", status, import_started.elapsed().as_millis());
     }
     cancel.checkpoint()?;
-    let plan = profile::make(root, profile, jobs, compiler_cache, mode, reuse_zip)?;
+    let plan = profile::make(
+        root,
+        profile,
+        jobs,
+        compiler_cache,
+        mode,
+        reuse_zip,
+        batch_cancel.is_some(),
+    )?;
     r.say("plan", format!("Kaynak: {}", root.display()));
     r.say("plan", format!("Profil: {}", plan.label));
     r.say("plan", format!("Derleme türü: {}", plan.mode.label()));
     match &plan.target {
+        Target::Cargo { batch_dir: Some(_), .. } => r.say("plan", "Cargo kuyruk önbelleği bu projeye özeldir: .tezgah/cargo-batch."),
         Target::Go { .. }=>r.say("plan","Go 1.18+ • tek modül. Yerel araç zinciri, go.work kapalı; go.mod ve go.sum için geçici kopyalar kullanılır."),
         Target::Python { app_dir:Some(_), .. } => r.say("plan","PyInstaller 6+ gerekir. Uygulama klasörün içinden çalışır; yalnızca EXE’yi değil, tüm klasörü taşıyın."),
         Target::Android { quick_publish:Some(_), .. } => r.say("plan","Android hızlı deneme debug APK üretir. Standart da debug ise ek hız kazanımı beklenmez."),

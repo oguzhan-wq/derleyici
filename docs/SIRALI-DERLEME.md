@@ -28,3 +28,5 @@ Windows varsayılan kurulumunda komut PATH’e eklenmez. PowerShell’den şöyl
 ```
 
 Planı gördükten sonra, proje kaynaklarına güveniyorsan `--plan` yerine `--trusted` yaz. Kuyruk yerel disk içindir; proje yolları bağlantı olmamalı ve Windows dosya sistemi dosya kimliklerini desteklemelidir.
+
+Standart Rust kuyruk girdileri derleme ara dosyalarını kendi proje klasörlerindeki `.tezgah/cargo-batch` altında tutar. Böylece ortak bir Cargo hedef yolu tanımlı olsa bile aynı çalıştırılabilir ada sahip iki ayrı proje birbirinin sonucunu kullanmaz. Bu ilk kuyruk derlemesinde yeni bir yerel önbellek oluşabilir; sonraki çalıştırmalar onu yeniden kullanır.

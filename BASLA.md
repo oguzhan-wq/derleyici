@@ -1,4 +1,4 @@
-# Tezgâh 0.7.1
+# Tezgâh 0.7.2
 
 Tezgâh, proje türünü algılayan yerel bir derleme ve paketleme yöneticisidir. Kendi derleyicilerini icat etmez; yerelde kurulu araçları çalıştırır. Proje içeriğini sunucuya yüklemez. Derleme aracı kendi bağımlılıklarını indirmeye çalışabilir.
 

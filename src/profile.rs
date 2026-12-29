@@ -58,6 +58,7 @@ pub enum Target {
     },
     Cargo {
         quick_dir: Option<PathBuf>,
+        batch_dir: Option<PathBuf>,
     },
     CMake {
         bin: Option<String>,
@@ -323,6 +324,7 @@ pub fn make(
     ccache: bool,
     mode: Mode,
     reuse_zip: bool,
+    batch: bool,
 ) -> AppResult<Plan> {
     let quick = mode == Mode::Quick;
     let jobs = jobs.to_string();
@@ -409,12 +411,18 @@ pub fn make(
                 return Err("Cargo.toml bulunamadı.".into());
             }
             const QUICK_CARGO: &str = ".tezgah/cargo-quick";
+            const BATCH_CARGO: &str = ".tezgah/cargo-batch";
+            let batch_dir = (batch && !quick).then(|| root.join(BATCH_CARGO));
             let mut s = Step::new(pick_tool(&["cargo"]), &["build"]);
             if quick {
                 s.args
                     .extend(["--profile", "dev", "--target-dir", QUICK_CARGO].map(str::to_owned));
             } else {
                 s.args.push("--release".into());
+                if batch_dir.is_some() {
+                    s.args
+                        .extend(["--target-dir", BATCH_CARGO].map(str::to_owned));
+                }
             }
             s.args.extend(
                 ["--jobs", &jobs, "--message-format=json-render-diagnostics"].map(str::to_owned),
@@ -435,6 +443,7 @@ pub fn make(
                 },
                 Target::Cargo {
                     quick_dir: quick.then(|| root.join(QUICK_CARGO)),
+                    batch_dir,
                 },
             )
         }
