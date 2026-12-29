@@ -1,0 +1,49 @@
+name: Python tek EXE olcumu
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/python-perf.yml'
+      - 'ci/benchmark_python_windows.py'
+      - 'ci/python_fixture/**'
+
+permissions:
+  contents: read
+
+jobs:
+  pyinstaller:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Build CLI and isolate dependencies
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust kurulamadı.' }
+          cargo +stable build --locked --release --bin tezgah
+          if ($LASTEXITCODE) { throw 'CLI derlenemedi.' }
+          python -m venv "$env:RUNNER_TEMP\perf-env"
+          if ($LASTEXITCODE) { throw 'Sanal ortam oluşturulamadı.' }
+          & "$env:RUNNER_TEMP\perf-env\Scripts\python.exe" -m pip install --only-binary=:all: -r ci/python_fixture/requirements.txt
+          if ($LASTEXITCODE) { throw 'Ölçüm bağımlılıkları kurulamadı.' }
+          & "$env:RUNNER_TEMP\perf-env\Scripts\python.exe" -m pip check
+      - name: Build and run 12 single-file EXEs in paired rounds
+        shell: pwsh
+        run: |
+          & "$env:RUNNER_TEMP\perf-env\Scripts\python.exe" -u ci/benchmark_python_windows.py --rounds 2 --report python-performance.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Python-tek-EXE-olcumu
+          path: python-performance.json
+          if-no-files-found: error
+          retention-days: 30
