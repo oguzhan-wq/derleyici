@@ -100,6 +100,22 @@ Section "Tezgâh"
   WriteRegDWORD HKCU "${REG_UNINSTALL}" "NoRepair" 1
 SectionEnd
 
+; Probe without changing any payload. A running app or shared file can
+; block deletion. A failure keeps the uninstaller and registrations intact.
+Function un.CanDeletePayload
+  Exch $2
+  IfFileExists "$2" 0 not_present
+  System::Call 'kernel32::CreateFileW(w r2, i 0x00010000, i 7, p 0, i 3, i 0x80, p 0) p.r3'
+  ${If} $3 == -1
+    MessageBox MB_ICONSTOP "Kaldırma bekliyor: Tezgâh veya dosyalarından biri açık. Uygulamayı kapatıp tekrar deneyin." /SD IDOK
+    SetErrorLevel 4
+    Abort
+  ${EndIf}
+  System::Call 'kernel32::CloseHandle(p r3)'
+  not_present:
+  Pop $2
+FunctionEnd
+
 Section "Uninstall"
   SetShellVarContext current
   ; A copied uninstaller must not delete files in an unrelated folder.
@@ -111,7 +127,20 @@ Section "Uninstall"
     SetErrorLevel 2
     Abort
   ${EndIf}
-  ; Do not unregister another installation or remove user-owned settings.
+  Push "$INSTDIR\tezgah.exe"
+  Call un.CanDeletePayload
+  Push "$INSTDIR\tezgah-masa.exe"
+  Call un.CanDeletePayload
+  Push "$INSTDIR\BASLA.md"
+  Call un.CanDeletePayload
+  ; Never recurse into user projects or cached build outputs.
+  Delete "$INSTDIR\tezgah.exe"
+  Delete "$INSTDIR\tezgah-masa.exe"
+  Delete "$INSTDIR\BASLA.md"
+  IfFileExists "$INSTDIR\tezgah.exe" retry_later
+  IfFileExists "$INSTDIR\tezgah-masa.exe" retry_later
+  IfFileExists "$INSTDIR\BASLA.md" retry_later
+  ; Keep registration until payload has been removed successfully.
   ${If} $0 == $INSTDIR
     Delete "$SMPROGRAMS\Tezgah\Tezgah.lnk"
     Delete "$SMPROGRAMS\Tezgah\Kaldir.lnk"
@@ -130,10 +159,12 @@ Section "Uninstall"
     DeleteRegValue HKCU "${REG_UNINSTALL}" "NoRepair"
     DeleteRegKey /ifempty HKCU "${REG_UNINSTALL}"
   ${EndIf}
-  ; Never recurse into user projects or cached build outputs.
-  Delete "$INSTDIR\tezgah.exe"
-  Delete "$INSTDIR\tezgah-masa.exe"
-  Delete "$INSTDIR\BASLA.md"
   Delete "$INSTDIR\Kaldir.exe"
   RMDir "$INSTDIR"
+  Goto uninstall_done
+  retry_later:
+    MessageBox MB_ICONSTOP "Bazı uygulama dosyaları kaldırılamadı. Tezgâh’ı kapatıp kaldırıcıyı tekrar çalıştırın." /SD IDOK
+    SetErrorLevel 4
+    Abort
+  uninstall_done:
 SectionEnd

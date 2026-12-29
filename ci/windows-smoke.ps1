@@ -75,12 +75,43 @@ $settings.Dispose()
 $copied = Join-Path $collision 'Kaldir.exe'
 Copy-Item -LiteralPath "$installDir\Kaldir.exe" -Destination $copied
 $attempt = Start-Process -FilePath $copied -ArgumentList '/S' -Wait -PassThru
-if ($attempt.ExitCode -eq 0 -or (Get-Content -LiteralPath $collisionDoc -Raw) -ne 'user-owned-file' -or
-    !(Test-Path -LiteralPath "$installDir\tezgah.exe")) {
+# NSIS copies its uninstaller to TEMP for self-removal; its outer launcher
+# can return 0 before forwarding the inner instance's exit status.
+$record = $reg.OpenSubKey($uninstallKey)
+$origin = "$installDir\tezgah.exe"
+Write-Host "Copied uninstaller: launcher=$($attempt.ExitCode), original present=$(Test-Path -LiteralPath $origin)"
+if (!(Test-Path -LiteralPath $collisionDoc) -or
+    (Get-Content -LiteralPath $collisionDoc -Raw) -ne 'user-owned-file' -or
+    !(Test-Path -LiteralPath $origin) -or
+    !$record -or $record.GetValue('InstallLocation') -ne $installDir) {
     throw 'Farklı dizine kopyalanan kaldırıcı beklenmedik bir işlem yaptı.'
 }
+$record.Dispose()
 $sentinel = Join-Path $installDir 'deneme-cikti.txt'
 Set-Content -LiteralPath $sentinel -Value 'keep' -NoNewline
+$again = Start-Process -FilePath $setup -ArgumentList "/S /D=$installDir" -Wait -PassThru
+if ($again.ExitCode -or (Get-Content -LiteralPath $sentinel -Raw) -ne 'keep') {
+    throw 'Tekrar kurulum kullanıcı çıktısını korumadı.'
+}
+$settings = $reg.OpenSubKey($appKey)
+if (!$settings -or $settings.GetValue('TestPreference') -ne 'keep') {
+    throw 'Tekrar kurulum kullanıcı ayarlarını korumadı.'
+}
+$settings.Dispose()
+$other = Join-Path $env:RUNNER_TEMP "Tezgah Farkli Hedef $([guid]::NewGuid().ToString('N'))"
+$again = Start-Process -FilePath $setup -ArgumentList "/S /D=$other" -Wait -PassThru
+if ($again.ExitCode -eq 0 -or (Test-Path -LiteralPath "$other\tezgah.exe")) {
+    throw 'Kurulum var olan kısayolları başka hedefe yöneltti.'
+}
+$hold = [IO.File]::Open("$installDir\tezgah-masa.exe", 'Open', 'Read', 'Read')
+try {
+    $locked = Start-Process -FilePath "$installDir\Kaldir.exe" -ArgumentList "/S _?=$installDir" -Wait -PassThru
+    if ($locked.ExitCode -eq 0 -or !$reg.OpenSubKey($uninstallKey) -or
+        !(Test-Path -LiteralPath "$installDir\tezgah.exe") -or
+        !(Test-Path -LiteralPath "$installDir\Kaldir.exe")) {
+        throw 'Kilitli dosyada kaldırıcı, kayıtlar veya diğer ikili kaldırıldı.'
+    }
+} finally { $hold.Dispose() }
 $p = Start-Process -FilePath "$installDir\Kaldir.exe" -ArgumentList '/S' -Wait -PassThru
 if ($p.ExitCode) { throw "Kaldırma başarısız: $($p.ExitCode)" }
 foreach ($name in 'tezgah.exe','tezgah-masa.exe','Kaldir.exe','BASLA.md') {
