@@ -1,4 +1,4 @@
-Unicode true
+﻿Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
 !ifndef BIN_DIR
@@ -45,9 +45,9 @@ FunctionEnd
 
 Section "Tezgâh"
   SetOutPath "$INSTDIR"
-  File "${BIN_DIR}/tezgah.exe"
-  File "${BIN_DIR}/tezgah-masa.exe"
-  File "../BASLA.md"
+  File "${BIN_DIR}\tezgah.exe"
+  File "${BIN_DIR}\tezgah-masa.exe"
+  File "..\BASLA.md"
   WriteUninstaller "$INSTDIR\Kaldir.exe"
   CreateDirectory "$SMPROGRAMS\Tezgah"
   CreateShortcut "$SMPROGRAMS\Tezgah\Tezgah.lnk" "$INSTDIR\tezgah-masa.exe"
