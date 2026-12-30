@@ -1,7 +1,7 @@
 name: Tezgah kurulum paketi
 on:
   push:
-    branches: [main, deneme/surum-073]
+    branches: [main, deneme/surum-074]
   workflow_dispatch:
 permissions:
   contents: read
@@ -33,6 +33,9 @@ jobs:
           cargo +stable test --locked
           if ($LASTEXITCODE) { throw 'Testler başarısız.' }
           ./ci/link_windows_resources.ps1
+          $env:PYTHONUTF8 = '1'
+          python -u ci/check_prepare_deps.py --cli target/release/tezgah.exe
+          if ($LASTEXITCODE) { throw 'Bağımlılık denetimi başarısız.' }
           python -m pip install 'PyInstaller>=6.12,<7'
           if ($LASTEXITCODE) { throw 'PyInstaller kurulmadı.' }
           $env:PYTHONUTF8 = '1'
@@ -73,7 +76,7 @@ jobs:
         run: ./ci/windows-smoke.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: Tezgah-0.7.3-Windows-x64
+          name: Tezgah-0.7.4-Windows-x64
           path: teslim/
           if-no-files-found: error
           retention-days: 30
@@ -102,6 +105,29 @@ jobs:
           (cd "$stage"; gradle wrapper --gradle-version 8.9)
           python3 -u ci/check_builds.py --android "$stage"
           target/release/tezgah verify --file "$stage/app/build/outputs/apk/debug/app-debug.apk" --json
+
+  android-windows-prepare:
+    runs-on: windows-2022
+    timeout-minutes: 23
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Verify native Windows automatic JDK preparation and build a real APK
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust kurulumu başarısız.' }
+          cargo +stable build --locked --release --bin tezgah
+          if ($LASTEXITCODE) { throw 'Tezgâh derlemesi başarısız.' }
+          ./ci/check_android_prepare_windows.ps1
 
   linux-performance:
     runs-on: ubuntu-24.04

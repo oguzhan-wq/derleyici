@@ -262,6 +262,8 @@ mod runner {
                 "Cargo derleme",
                 "Go derleme",
                 "Python ortamı",
+                "Python bağımlılık hazırlığı",
+                "Android JDK indirme",
                 "Python sözdizimi",
                 "Python paketleme",
                 "Node sözdizimi",
@@ -318,6 +320,8 @@ mod runner {
         pub mode: Mode,
         pub reuse_zip: bool,
         pub fast_python_compression: bool,
+        // A per-selection opt-in only, never loaded from the project or settings.
+        pub prepare_deps: bool,
     }
     impl Selection {
         pub fn new(profile: usize, workers: usize, mode: Mode) -> Self {
@@ -327,6 +331,20 @@ mod runner {
                 mode,
                 reuse_zip: false,
                 fast_python_compression: false,
+                prepare_deps: false,
+            }
+        }
+        pub fn preparation_note(self) -> &'static str {
+            if !self.prepare_deps {
+                return "";
+            }
+            match PROFILES.get(self.profile).map(|p| p.0) {
+                Some("auto" | "python" | "android") => concat!(
+                    "\n\nEksikleri hazırla: Tezgâh, Python için PyInstaller ve requirements.txt paketlerini PyPI’dan, ",
+                    "Android için uygun JDK’yı Microsoft’tan indirip kullanıcıya özel ayrı bir ortama kurabilir. ",
+                    "Sistem PATH ayarını değiştirmez. Diğer profillerde yalnızca araçları denetler."
+                ),
+                _ => "\n\nEksikleri hazırla: Bu profilde Tezgâh yalnızca araçları denetler. Derleme sırasında proje kendi bağımlılıklarını indirebilir.",
             }
         }
     }
@@ -349,6 +367,9 @@ mod runner {
                 self.selection.mode.label(), WORKERS.get(self.selection.workers).copied().unwrap_or("Belirsiz"),
                 if self.selection.reuse_zip { "Yeniden kullan" } else { "Kapalı" }
             );
+            if self.selection.prepare_deps {
+                report.push_str("Eksikleri hazırla: Seçildi\r\n");
+            }
             if PROFILES
                 .get(self.selection.profile)
                 .is_some_and(|(profile, _)| {
@@ -554,6 +575,7 @@ mod runner {
             mode,
             reuse_zip,
             fast_python_compression,
+            prepare_deps,
         } = selection;
         if job == Job::Doctor {
             return Ok(vec!["doctor".into(), "--json".into()]);
@@ -602,6 +624,14 @@ mod runner {
                 );
             }
             a.extend(["--python-compression".into(), "fast".into()]);
+        }
+        if prepare_deps {
+            // Reject stale state independently of the native checkbox. A manifest
+            // must already have been resolved to its visible project directory.
+            if source(&path.to_string_lossy())? != path {
+                return Err("Hazırlık için yerel bir proje klasörü veya ZIP seçin.".into());
+            }
+            a.push("--prepare-deps".into());
         }
         a.push("--mode".into());
         a.push(mode.cli().into());
@@ -691,6 +721,10 @@ mod runner {
                     let m = row.message;
                     let tip = if m.contains("Birden fazla proje") {
                         "Hedef profilini elle seçin, ardından Ctrl+P ile planı inceleyin."
+                    } else if m.contains("No module named PyInstaller") {
+                        "PyInstaller eksik. «Eksikleri hazırla» seçeneğiyle yeniden derleyin veya seçili Python ortamını denetleyin."
+                    } else if m.contains("JAVA_HOME is not set") {
+                        "Java bulunamadı. Uyumlu JDK için «Eksikleri hazırla» seçeneğini deneyin. APK için Android SDK da gerekir."
                     } else if m.contains("PATH") || m.contains("bulunamadı") {
                         "Kaynağı ve «Araçları denetle» listesini kontrol edin."
                     } else {
@@ -926,6 +960,15 @@ mod runner {
                 .finish(false, Some(1), Some(Mode::Standard), 1)
                 .unwrap_err()
                 .contains("Ctrl+P"));
+            for message in ["No module named PyInstaller", "ERROR: JAVA_HOME is not set"] {
+                let row = json!({"kind":"error","message":message}).to_string();
+                let (error, logs) = parse(&row, true);
+                assert_eq!(logs, vec![message]);
+                assert!(error
+                    .finish(false, Some(1), Some(Mode::Quick), 1)
+                    .unwrap_err()
+                    .contains("Eksikleri hazırla"));
+            }
         }
 
         #[test]
@@ -1087,6 +1130,8 @@ mod runner {
             let timings = [
                 json!({"kind":"timing","message":"SecretCommand", "stage":"import","elapsed_ms":2}),
                 json!({"kind":"timing","message":"SecretModule", "stage":"Python ortamı","elapsed_ms":10}),
+                json!({"kind":"timing","message":"SecretPackage", "stage":"Python bağımlılık hazırlığı","elapsed_ms":42}),
+                json!({"kind":"timing","message":"SecretJdk", "stage":"Android JDK indirme","elapsed_ms":84}),
                 json!({"kind":"timing","message":"SecretPath", "stage":"Python paketleme","elapsed_ms":14}),
                 json!({"kind":"timing","message":"SecretValue", "stage":"SecretStage\r\nPath", "elapsed_ms":1}),
                 json!({"kind":"timing","message":"SecretGoInfo", "stage":"Go derleme","elapsed_ms":3}),
@@ -1105,6 +1150,7 @@ mod runner {
             let mut selection = Selection::new(2, 1, Mode::Standard);
             selection.reuse_zip = true;
             selection.fast_python_compression = true;
+            selection.prepare_deps = true;
             let job = stats(selection, measured);
             let result = summary.finish(true, Some(0), Some(Mode::Standard), 0);
             let report = job.redacted(&result);
@@ -1115,11 +1161,14 @@ mod runner {
                 "1 işçi",
                 "Python  /  PyInstaller",
                 "Yeniden kullan",
+                "Eksikleri hazırla: Seçildi",
                 "Python tek EXE sıkıştırma tercihi: Hızlı (pencere seçimi)",
                 "Başarılı | 2 dosya",
                 "Çıkış kodu: 0",
                 "Arşiv hazırlığı: 2 ms",
                 "Python ortamı: 10 ms",
+                "Python bağımlılık hazırlığı: 42 ms",
+                "Android JDK indirme: 84 ms",
                 "Python paketleme: 14 ms",
                 "Go derleme: 3 ms",
                 "Diğer aşama: 1 ms",
@@ -1328,6 +1377,73 @@ mod runner {
             }
             fs::remove_file(zip).unwrap();
             fs::remove_dir(dir).unwrap();
+        }
+
+        #[test]
+        fn preparation_needs_an_explicit_local_selection_and_never_bypasses_consent() {
+            let tmp = CancelFile::reserve().unwrap();
+            let zip = tmp.dir.join("Ödev & proje.ZIP");
+            fs::write(&zip, b"PK").unwrap();
+            for (profile, (name, _)) in PROFILES.iter().enumerate() {
+                for mode in MODES {
+                    let mut s = Selection::new(profile, 1, mode);
+                    assert!(!s.prepare_deps && s.preparation_note().is_empty());
+                    for job in [Job::Plan, Job::Build] {
+                        if let Ok(args) = arguments(job, &zip, s, job == Job::Build, None) {
+                            assert!(!args.iter().any(|v| v == "--prepare-deps"));
+                        }
+                    }
+                    s.prepare_deps = true;
+                    let note = s.preparation_note();
+                    assert!(note.contains("yalnızca araçları denetler"));
+                    for term in ["PyPI", "JDK", "PATH"] {
+                        assert_eq!(
+                            note.contains(term),
+                            matches!(*name, "auto" | "python" | "android")
+                        );
+                    }
+                    assert_eq!(
+                        arguments(Job::Doctor, &zip, s, false, None).unwrap(),
+                        ["doctor", "--json"]
+                    );
+                    for path in [&zip, &tmp.dir] {
+                        assert!(arguments(Job::Build, path, s, false, None).is_err());
+                        for job in [Job::Plan, Job::Build] {
+                            let args = arguments(job, path, s, job == Job::Build, None);
+                            if mode.supported(name) {
+                                let args = args.unwrap();
+                                assert_eq!(
+                                    args.iter().filter(|v| *v == "--prepare-deps").count(),
+                                    1
+                                );
+                                assert_eq!(
+                                    args.iter().any(|v| v == "--trusted"),
+                                    job == Job::Build
+                                );
+                            } else {
+                                assert!(args.is_err());
+                            }
+                        }
+                    }
+                }
+            }
+            let mut python = Selection::new(2, 1, Mode::Standard);
+            python.prepare_deps = true;
+            python.reuse_zip = true;
+            python.fast_python_compression = true;
+            let args = arguments(Job::Build, &zip, python, true, None).unwrap();
+            for flag in ["--prepare-deps", "--reuse-zip", "--python-compression"] {
+                assert_eq!(args.iter().filter(|v| *v == flag).count(), 1);
+            }
+            fs::remove_file(&zip).unwrap();
+            python.reuse_zip = false;
+            for path in [
+                zip.as_path(),
+                Path::new("goreli.zip"),
+                Path::new(r"\\sunucu\proje.zip"),
+            ] {
+                assert!(arguments(Job::Build, path, python, true, None).is_err());
+            }
         }
 
         #[test]
@@ -1681,6 +1797,8 @@ mod gui {
     const REUSE: i32 = 123;
     const COPY_PATH: i32 = 124;
     const FAST_PYTHON: i32 = 125;
+    const PREPARE: i32 = 126;
+    const SOURCE_TIMER: usize = 2;
     const INK: u32 = 0x292821;
     const MUTED: u32 = 0x696960;
     const TEAL: u32 = 0x655007;
@@ -1690,7 +1808,7 @@ mod gui {
     const COPPER: u32 = 0x286ecb;
     const INVERSE: u32 = 0xeef6ee;
     const DARK: u32 = 0x282620;
-    const BUTTONS: [i32; 12] = [
+    const BUTTONS: [i32; 13] = [
         PATH,
         PASTE,
         DIR,
@@ -1703,6 +1821,7 @@ mod gui {
         DOCTOR,
         REUSE,
         FAST_PYTHON,
+        PREPARE,
     ];
     struct Running {
         channel: Receiver<Event>,
@@ -1726,6 +1845,7 @@ mod gui {
     static BRUSH:Cell<[H;3]>=const{Cell::new([0;3])};
     static TASK:RefCell<Option<Running>>=const{RefCell::new(None)};
     static BUSY:Cell<bool>=const{Cell::new(false)};
+    static SOURCE_READY:Cell<bool>=const{Cell::new(false)};
     static HISTORY:RefCell<History>=RefCell::new(History::default());
     static FAILURE:Cell<bool>=const{Cell::new(false)};
     }
@@ -1824,6 +1944,13 @@ mod gui {
         let (mode, profile) = chosen(h);
         let source = get(GetDlgItem(h, PATH));
         let ready = !busy() && mode.supported(profile) && !source.trim().is_empty();
+        let prepare = GetDlgItem(h, PREPARE);
+        let offer = !source.trim().is_empty() && SOURCE_READY.with(Cell::get);
+        if !offer {
+            SendMessageW(prepare, 0xf1, 0, 0); // BM_SETCHECK
+        }
+        ShowWindow(prepare, if offer { 8 } else { 0 });
+        EnableWindow(prepare, (offer && !busy()) as i32);
         let zip = zip_candidate(&source, profile);
         let toggle = GetDlgItem(h, REUSE);
         if !zip {
@@ -1903,15 +2030,31 @@ mod gui {
     unsafe fn reset_selection(h: H, id: i32) {
         if matches!(id, PATH | PROFILE) {
             SendMessageW(GetDlgItem(h, REUSE), 0xf1, 0, 0);
+            SendMessageW(GetDlgItem(h, PREPARE), 0xf1, 0, 0);
+        }
+        if id == PATH {
+            // Drop the previous opt-in synchronously. Only inspect a hand-typed
+            // path after a short pause, not on every keystroke.
+            let field = GetDlgItem(h, PATH);
+            KillTimer(h, SOURCE_TIMER);
+            let defer = GetFocus() == field && SetTimer(h, SOURCE_TIMER, 180, 0) != 0;
+            SOURCE_READY.with(|v| v.set(!defer && source(&get(field)).is_ok()));
         }
         if matches!(id, PATH | PROFILE | MODE) {
             SendMessageW(GetDlgItem(h, FAST_PYTHON), 0xf1, 0, 0);
         }
         clear_outputs(h, id == PATH);
-        set(
-            GetDlgItem(h, LOG),
-            "Planı görmek için Ctrl+P, derlemeyi başlatmak için F5.\r\nHızlı deneme: Rust/CMake debug, Python uygulama klasörü, Android debug APK.\r\nYalnızca güvendiğiniz kaynakları onaylayın.",
-        );
+        let help = if SendMessageW(GetDlgItem(h, PREPARE), 0xf0, 0, 0) == 1 {
+            concat!(
+                "Eksikleri hazırla açık. Plan indirme yapmaz.\r\n",
+                "Onayınızla Python paketleri veya uygun JDK ayrı bir ortama kurulur.\r\n",
+                "Diğer profillerde yalnızca araçlar denetlenir.\r\n",
+                "Yalnızca güvendiğiniz kaynakları onaylayın."
+            )
+        } else {
+            "Planı görmek için Ctrl+P, derlemeyi başlatmak için F5.\r\nHızlı deneme: Rust/CMake debug, Python uygulama klasörü, Android debug APK.\r\nYalnızca güvendiğiniz kaynakları onaylayın."
+        };
+        set(GetDlgItem(h, LOG), help);
         status(h, "Hazır".into(), false);
     }
     unsafe fn log(h: H, msg: &str) {
@@ -2221,6 +2364,14 @@ mod gui {
         }
         let raw = get(GetDlgItem(h, PATH));
         let (mode, profile_key) = chosen(h);
+        let prepare = GetDlgItem(h, PREPARE);
+        let prepare_deps = job != Job::Doctor
+            && SOURCE_READY.with(Cell::get)
+            && SendMessageW(prepare, 0xf0, 0, 0) == 1;
+        let reuse = GetDlgItem(h, REUSE);
+        let reuse_zip = job != Job::Doctor
+            && zip_candidate(&raw, profile_key)
+            && SendMessageW(reuse, 0xf0, 0, 0) == 1;
         let fast = GetDlgItem(h, FAST_PYTHON);
         let fast_python_compression = job != Job::Doctor
             && mode.supports_fast_python_compression(profile_key)
@@ -2234,8 +2385,15 @@ mod gui {
                         set(GetDlgItem(h, PATH), &path.to_string_lossy());
                         // Normalizing a quoted path or manifest to its project
                         // sends EN_CHANGE but does not change the chosen source.
-                        if fast_python_compression {
-                            SendMessageW(fast, 0xf1, 1, 0);
+                        KillTimer(h, SOURCE_TIMER);
+                        SOURCE_READY.with(|v| v.set(true));
+                        update_actions(h);
+                        for (control, checked) in [
+                            (fast, fast_python_compression),
+                            (reuse, reuse_zip),
+                            (prepare, prepare_deps),
+                        ] {
+                            SendMessageW(control, 0xf1, checked as usize, 0);
                         }
                     }
                     path
@@ -2251,9 +2409,8 @@ mod gui {
         let jobs = selected_index(h, JOBS);
         let mut selection = Selection::new(profile, jobs, mode);
         selection.fast_python_compression = fast_python_compression;
-        selection.reuse_zip = job != Job::Doctor
-            && zip_candidate(&selected.to_string_lossy(), profile_key)
-            && SendMessageW(GetDlgItem(h, REUSE), 0xf0, 0, 0) == 1; // BM_GETCHECK
+        selection.reuse_zip = reuse_zip;
+        selection.prepare_deps = prepare_deps;
         if job != Job::Doctor && !mode.supported(profile_key) {
             popup(
                 h,
@@ -2287,7 +2444,8 @@ mod gui {
             } else {
                 ""
             };
-            let q = format!("Proje betikleri Windows hesabınızla kod çalıştırabilir ve internetten bağımlılık indirebilir.\n\nKaynak: {}\nProfil: {label}\nDerleme türü: {build_label}{note}\nParalel iş: {workers}{reuse}{compression}\n\nBu kaynağa güveniyor ve derlemeyi başlatmak istiyor musunuz?",selected.display());
+            let preparation = selection.preparation_note();
+            let q = format!("Proje betikleri Windows hesabınızla kod çalıştırabilir ve internetten bağımlılık indirebilir.\n\nKaynak: {}\nProfil: {label}\nDerleme türü: {build_label}{note}\nParalel iş: {workers}{reuse}{compression}{preparation}\n\nBu kaynağa güveniyor ve derlemeyi başlatmak istiyor musunuz?",selected.display());
             if MessageBoxW(
                 h,
                 wide(&q).as_ptr(),
@@ -2606,7 +2764,8 @@ mod gui {
             MoveWindow(GetDlgItem(h, id), x, dp(y), width.max(1), height.max(1), 1);
         };
         place(DOCTOR, w - dp(164), 24, dp(136), dp(34));
-        place(SOURCE_LABEL, dp(49), 87, w - dp(98), dp(34));
+        place(SOURCE_LABEL, dp(49), 87, w - dp(253), dp(34));
+        place(PREPARE, w - dp(195), 91, dp(147), dp(26));
         place(PATH, dp(57), 137, w - dp(432), dp(25));
         place(PASTE, w - dp(352), 132, dp(86), dp(35));
         place(DIR, w - dp(259), 132, dp(95), dp(35));
@@ -2705,6 +2864,7 @@ mod gui {
                 control(h, "BUTTON", PASTE, "Yapış&tır", 0xb, 1);
                 control(h, "BUTTON", DIR, "&Klasör seç", 0xb, 1);
                 control(h, "BUTTON", ARCHIVE, "Dosya / &ZIP", 0xb, 1);
+                control(h, "BUTTON", PREPARE, "&Eksikleri hazırla", 0x3, 4);
                 label(h, PROFILE_LABEL, "HEDEF P&ROFİLİ", 0, 4);
                 let combo = control(h, "COMBOBOX", PROFILE, "", 0x203, 0);
                 for (_, p) in PROFILES {
@@ -2758,7 +2918,7 @@ mod gui {
                 control(h, "BUTTON", COPY_PATH, "Yolu kopya&la", 0xb, 1);
                 control(h, "BUTTON", REVEAL, "Dosya konumu", 0xb, 1);
                 SendMessageW(out, 0xc5, 400000, 0);
-                if (PATH..=FAST_PYTHON).any(|id| GetDlgItem(h, id) == 0) {
+                if (PATH..=PREPARE).any(|id| GetDlgItem(h, id) == 0) {
                     return -1;
                 }
                 update_actions(h);
@@ -2794,7 +2954,7 @@ mod gui {
             }
             0x133 | 0x138 | 0x135
                 if m != 0x135
-                    || [REUSE, FAST_PYTHON]
+                    || [REUSE, FAST_PYTHON, PREPARE]
                         .iter()
                         .any(|&id| l == GetDlgItem(h, id)) =>
             {
@@ -2844,7 +3004,7 @@ mod gui {
                         COPY_PATH => output_action(h, OutputAction::CopyPath),
                         REPORT => copy_report(h),
                         PREVIOUS => show_previous(h),
-                        REUSE | FAST_PYTHON => reset_selection(h, id),
+                        REUSE | FAST_PYTHON | PREPARE => reset_selection(h, id),
                         ARCHIVE => archive(h),
                         DOCTOR => begin(h, Job::Doctor),
                         PLAN => begin(h, Job::Plan),
@@ -2862,6 +3022,10 @@ mod gui {
             0x113 => {
                 if w == 1 {
                     tick(h)
+                } else if w == SOURCE_TIMER {
+                    KillTimer(h, SOURCE_TIMER);
+                    SOURCE_READY.with(|v| v.set(source(&get(GetDlgItem(h, PATH))).is_ok()));
+                    update_actions(h);
                 }
                 0
             }
@@ -2941,6 +3105,7 @@ mod gui {
                     PASTE,
                     DIR,
                     ARCHIVE,
+                    PREPARE,
                     FAST_PYTHON,
                     REUSE,
                     PLAN,
@@ -3109,6 +3274,17 @@ mod gui {
             assert!(!enabled(REVEAL) && !visible(REPORT) && !visible(PREVIOUS));
             assert!(!visible(COPY_PATH) && !enabled(COPY_PATH) && visible(STOP));
             assert!(!visible(REUSE) && !checked());
+            let prepare = child(PREPARE);
+            let wants_prep = || SendMessageW(prepare, 0xf0, 0, 0) == 1;
+            let opt_in = || {
+                assert!(visible(PREPARE) && enabled(PREPARE) && !wants_prep());
+                SendMessageW(prepare, 0xf1, 1, 0);
+                SendMessageW(h, 0x111, PREPARE as usize, prepare);
+                assert!(wants_prep() && get(child(LOG)).contains("Plan indirme yapmaz"));
+                assert!(!busy());
+            };
+            assert!(!visible(PREPARE) && !enabled(PREPARE) && !wants_prep());
+            assert_eq!(get(prepare).replace('&', ""), "Eksikleri hazırla");
             set(child(PATH), r"C:\Ödev\Proje.zip");
             assert!(visible(REUSE) && !checked());
             SendMessageW(child(REUSE), 0xf1, 1, 0);
@@ -3149,6 +3325,56 @@ mod gui {
             choose(PROFILE, 0);
             assert!(!visible(FAST_PYTHON) && !is_fast_checked());
             assert!(visible(REUSE) && visible(MODE_HINT));
+
+            let fixture =
+                std::env::temp_dir().join(format!("Tezgah GUI hazırlık {}", std::process::id()));
+            std::fs::create_dir(&fixture).unwrap();
+            let zip = fixture.join("Ders.ZIP");
+            std::fs::write(&zip, b"PK").unwrap();
+            let select_source = |s: &str| {
+                set(child(PATH), s);
+                SendMessageW(h, 0x113, SOURCE_TIMER, 0);
+            };
+            select_source(&fixture.to_string_lossy());
+            opt_in(); // Auto + local folder
+            select_source(&zip.to_string_lossy());
+            opt_in(); // A new source never inherits consent.
+            choose(PROFILE, python);
+            opt_in(); // A profile switch resets it too.
+            for id in [FAST_PYTHON, REUSE] {
+                assert!(visible(id) && enabled(id));
+                SendMessageW(child(id), 0xf1, 1, 0);
+                SendMessageW(h, 0x111, id as usize, child(id));
+            }
+            assert!(wants_prep() && is_fast_checked() && checked());
+            choose(MODE, 1);
+            choose(JOBS, 2);
+            assert!(wants_prep() && !is_fast_checked() && checked());
+            BUSY.with(|slot| slot.set(true));
+            update_actions(h);
+            assert!(!enabled(PREPARE) && wants_prep());
+            BUSY.with(|slot| slot.set(false));
+            update_actions(h);
+            assert!(enabled(PREPARE) && wants_prep());
+            choose(
+                PROFILE,
+                PROFILES.iter().position(|p| p.0 == "android").unwrap(),
+            );
+            opt_in();
+            assert!(!visible(REUSE) && !visible(FAST_PYTHON));
+            for (index, _) in PROFILES.iter().enumerate() {
+                choose(PROFILE, index);
+                opt_in();
+            }
+            choose(PROFILE, 0);
+            opt_in();
+            set(child(PATH), r"goreli.zip");
+            assert!(!visible(PREPARE) && !wants_prep());
+            std::fs::remove_file(&zip).unwrap();
+            select_source(&zip.to_string_lossy());
+            assert!(!visible(PREPARE) && !enabled(PREPARE));
+            std::fs::remove_dir(&fixture).unwrap();
+            choose(MODE, 0);
 
             let complete = |result| {
                 clear_outputs(h, false);
@@ -3196,6 +3422,8 @@ mod gui {
                 assert_ne!(GetWindowRect(child(id), &mut area), 0);
                 area
             };
+            assert!(bounds(SOURCE_LABEL).r < bounds(PREPARE).l);
+            assert!(bounds(PREPARE).b < bounds(ARCHIVE).t);
             assert!(bounds(REPORT).r < bounds(PREVIOUS).l);
             assert!(bounds(PREVIOUS).r < bounds(STOP).l);
             assert!(bounds(REPORT).r < bounds(COPY_PATH).l);

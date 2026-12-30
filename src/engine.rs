@@ -92,6 +92,10 @@ struct Evidence {
     python_environment: Option<String>,
     python_dynamic_imports: bool,
     python_data_verified: bool,
+    provision_python: bool,
+    provision_jdk: bool,
+    prepared_python: bool,
+    android_tools: Option<crate::android_tools::AndroidTools>,
 }
 
 fn invoke(
@@ -121,6 +125,56 @@ fn invoke(
                 .unwrap_or(step.program.as_os_str())
                 .to_string_lossy()
         ),
+        started.elapsed().as_millis(),
+    );
+    result
+}
+
+// Provisioners use the same process-tree management as the build. A setup
+// subprocess must never emit evidence that can be mistaken for a build result.
+pub(crate) fn provision_step(
+    cwd: &Path,
+    step: &Step,
+    cancel: &CancelToken,
+    r: Reporter,
+) -> BuildResult<()> {
+    setup_step(cwd, step, true, "Python bağımlılık hazırlığı", cancel, r)
+}
+
+pub(crate) fn jdk_download_step(
+    cwd: &Path,
+    step: &Step,
+    cancel: &CancelToken,
+    r: Reporter,
+) -> BuildResult<()> {
+    setup_step(cwd, step, false, "Android JDK indirme", cancel, r)
+}
+
+fn setup_step(
+    cwd: &Path,
+    step: &Step,
+    python: bool,
+    stage: &str,
+    cancel: &CancelToken,
+    r: Reporter,
+) -> BuildResult<()> {
+    cancel.checkpoint()?;
+    let started = Instant::now();
+    let mut evidence = Evidence {
+        provision_python: python,
+        provision_jdk: !python,
+        ..Default::default()
+    };
+    let target = Target::Custom(Vec::new());
+    let result = invoke_inner(cwd, step, &target, &mut evidence, cancel, r);
+    let state = match &result {
+        Ok(()) => "tamamlandı",
+        Err(BuildStop::Canceled) => "iptal edildi",
+        Err(_) => "başarısız",
+    };
+    r.timing(
+        stage,
+        &format!("{stage} • {state}"),
         started.elapsed().as_millis(),
     );
     result
@@ -186,6 +240,42 @@ fn invoke_inner(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if e.provision_python {
+        crate::provision_python::isolate(&mut command, root);
+    }
+    if e.provision_jdk {
+        for (key, _) in std::env::vars_os() {
+            let token = key.to_string_lossy().to_ascii_uppercase();
+            if token.starts_with("CURL_")
+                || matches!(
+                    token.as_str(),
+                    "SSL_CERT_FILE"
+                        | "SSL_CERT_DIR"
+                        | "SSLKEYLOGFILE"
+                        | "OPENSSL_CONF"
+                        | "HTTP_PROXY"
+                        | "HTTPS_PROXY"
+                        | "ALL_PROXY"
+                        | "FTP_PROXY"
+                        | "NO_PROXY"
+                        | "HOME"
+                        | "XDG_CONFIG_HOME"
+                )
+            {
+                command.env_remove(key);
+            }
+        }
+    }
+    if let Some(tools) = &e.android_tools {
+        tools.apply(&mut command);
+    }
+    if e.prepared_python {
+        command
+            .env_remove("PYTHONHOME")
+            .env_remove("PYTHONPATH")
+            .env_remove("VIRTUAL_ENV")
+            .env("PYTHONNOUSERSITE", "1");
+    }
     if let Target::Go { workers, .. } = target {
         crate::golang::configure(&mut command, workers)?;
     }
@@ -632,7 +722,9 @@ fn check_batch_cargo_dirs(root: &Path, target: &Path) -> AppResult<()> {
 
 pub fn execute(
     workspace: &crate::archive::Workspace,
-    plan: &Plan,
+    plan: &mut Plan,
+    python_setup: Option<crate::provision_python::Setup>,
+    prepare_android: bool,
     cancel: &CancelToken,
     r: Reporter,
 ) -> BuildResult<Vec<PathBuf>> {
@@ -654,6 +746,26 @@ pub fn execute(
     }
     // Lock through output validation: two overlapping builds must not certify each other's files.
     let _guard = build_lock(root)?;
+    let prepared_python = python_setup.is_some();
+    if let Some(setup) = python_setup {
+        setup.prepare(root, &mut plan.steps, cancel, r)?;
+        if let Some(step) = plan.steps.first() {
+            r.say(
+                "log",
+                format!("Hazırlanan Python: {}", step.program.display()),
+            );
+        }
+    }
+    let android_tools = if prepare_android {
+        let tools = crate::android_tools::prepare(root, true, cancel, r)?;
+        for note in &tools.notes {
+            r.say("log", note);
+        }
+        Some(tools)
+    } else {
+        None
+    };
+
     let mut go_snapshot = None;
     let mut pending = None;
     let mut before = std::collections::HashMap::new();
@@ -740,6 +852,8 @@ pub fn execute(
     }
     let mut e = Evidence {
         shared_zip: workspace.shared(),
+        prepared_python,
+        android_tools,
         ..Default::default()
     };
     let mut folder_stamp = None;

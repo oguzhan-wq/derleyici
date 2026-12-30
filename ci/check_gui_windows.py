@@ -157,6 +157,21 @@ def main():
             python_plan(expect_fast=True)
             assert config.read_bytes() == before and send(fast, 0x00F0) == 0
             print("Windows Win32 controls: default, opt-in and inherited Python compression plans verified.")
+
+            prepare = get_item(hwnd, 126)
+            assert prepare and visible(prepare) and enabled(prepare)
+            assert send(prepare, 0x00F0) == 0
+            (project / "requirements.txt").write_text("colorama==0.4.6\n", encoding="utf-8")
+            send(prepare, 0x00F1, 1)
+            send(hwnd, 0x0111, 126, prepare)
+            after(lambda: send(hwnd, 0x0111, 105, plan),
+                  lambda: ("Plan hazır" in text(log) and "colorama==0.4.6" in text(log)
+                           and "kurulumu yapılmayacak" in text(log) and enabled(plan)), 20)
+            assert not (project / ".tezgah").exists() and not (project / "should-not-run").exists()
+            assert send(prepare, 0x00F0) == 1
+            select(profile, 104, 0)
+            assert send(prepare, 0x00F0) == 0
+            print("Windows Win32 controls: preparation is opt-in, plan-only, and reset on profile change.")
         finally:
             if hwnd:
                 post(hwnd, 0x0010, 0, 0)  # WM_CLOSE

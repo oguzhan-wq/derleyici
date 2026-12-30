@@ -1,3 +1,4 @@
+mod android_tools;
 mod archive;
 mod artifact_check;
 mod batch;
@@ -5,8 +6,10 @@ mod cache_status;
 mod engine;
 mod golang;
 mod profile;
+mod provision_python;
 mod python_resources;
 mod python_stamp;
+mod tool_readiness;
 
 use profile::{Mode, Target};
 use serde_json::{json, Value};
@@ -208,7 +211,7 @@ fn run_with_cancel(
             return Ok(());
         }
         "--help" | "-h" => {
-            r.say("log","tezgah doctor [--json]\ntezgah batch --file <kuyruk.json> [--plan|--trusted] [--continue-on-error] [--cancel-file <yol>] [--json]\ntezgah cache --project <klasör> [--json]\ntezgah verify --file <exe|apk> [--sha256 <hash>] [--json]\ntezgah plan --project <klasör|zip> [--profile auto|python|rust|go|node|cmake|android|custom] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--reuse-zip] [--python-compression standard|fast] [--json]\ntezgah build --project <klasör|zip> --trusted [--profile ...] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--reuse-zip] [--python-compression standard|fast] [--cancel-file <yol>] [--json]\n--mode quick: Cargo dev, CMake Debug, PyInstaller 6+ klasör paketi, Android debug APK. Go, Node ve özel komutlarda desteklenmez.\n--python-compression fast: Python Standart modunda tek dosya için hızlı sıkıştırma (dosya büyüyebilir). standard: PyInstaller varsayılanını kullan. Belirtmezseniz proje veya mevcut ortam geçerlidir.\n--reuse-zip: Yalnızca Python ZIP’leri. Aynı arşiv tekrar seçildiğinde doğrulanmış kaynakları ve ara dosyaları kullanır; paketleme yine çalışır.\n--compiler-cache ccache: CMake + Ninja/Makefiles için yerel derleyici önbelleği (önceden kurulu ccache gerekli).\n--jobs: Cargo, Go, CMake ve Gradle için eşzamanlı iş sayısı. Varsayılan: kullanılabilir işlemcilerin yarısı (1–4).\nYalnızca güvendiğiniz projeleri derleyin. Derleme, kod çalıştırabilir ve araçlar bağımlılık indirebilir.");
+            r.say("log","tezgah doctor [--json]\ntezgah batch --file <kuyruk.json> [--plan|--trusted] [--continue-on-error] [--cancel-file <yol>] [--json]\ntezgah cache --project <klasör> [--json]\ntezgah verify --file <exe|apk> [--sha256 <hash>] [--json]\ntezgah plan --project <klasör|zip> [--profile auto|python|rust|go|node|cmake|android|custom] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--reuse-zip] [--python-compression standard|fast] [--prepare-deps] [--json]\ntezgah build --project <klasör|zip> --trusted [--profile ...] [--mode standard|quick] [--jobs 1..64] [--compiler-cache ccache] [--reuse-zip] [--python-compression standard|fast] [--prepare-deps] [--cancel-file <yol>] [--json]\n--mode quick: Cargo dev, CMake Debug, PyInstaller 6+ klasör paketi, Android debug APK. Go, Node ve özel komutlarda desteklenmez.\n--prepare-deps: İsteğe bağlı araç denetimi ve hazırlık. Plan yalnızca ön izler. Güvenilen Python/Android derlemesinde kullanıcıya özel bileşenler indirilebilir; diğer profillerde eksik araçlar raporlanır.\n--python-compression fast: Python Standart modunda tek dosya için hızlı sıkıştırma (dosya büyüyebilir). standard: PyInstaller varsayılanını kullan. Belirtmezseniz proje veya mevcut ortam geçerlidir.\n--reuse-zip: Yalnızca Python ZIP’leri. Aynı arşiv tekrar seçildiğinde doğrulanmış kaynakları ve ara dosyaları kullanır; paketleme yine çalışır.\n--compiler-cache ccache: CMake + Ninja/Makefiles için yerel derleyici önbelleği (önceden kurulu ccache gerekli).\n--jobs: Cargo, Go, CMake ve Gradle için eşzamanlı iş sayısı. Varsayılan: kullanılabilir işlemcilerin yarısı (1–4).\nYalnızca güvendiğiniz projeleri derleyin. Derleme, kod çalıştırabilir ve araçlar bağımlılık indirebilir.");
             return Ok(());
         }
         _ => return Err("Geçersiz komut. Yardım: tezgah --help".into()),
@@ -218,6 +221,7 @@ fn run_with_cancel(
     let mut compiler_cache = false;
     let mut compression = None;
     let mut reuse_zip = false;
+    let mut prepare_deps = false;
     let mut profile = "auto";
     let mut mode = Mode::Standard;
     let mut trusted = false;
@@ -229,6 +233,14 @@ fn run_with_cancel(
             "--project" => path = Some(Path::new(it.next().ok_or("Proje yolu eksik.")?)),
             "--trusted" => trusted = true,
             "--reuse-zip" => reuse_zip = true,
+            "--prepare-deps" => {
+                if prepare_deps || batch_cancel.is_some() {
+                    return Err(
+                        "--prepare-deps yalnızca tek proje için ve bir kez verilebilir.".into(),
+                    );
+                }
+                prepare_deps = true;
+            }
             "--mode" => mode = Mode::parse(it.next().ok_or("--mode için değer eksik.")?)?,
             "--python-compression" => {
                 if compression.is_some() {
@@ -286,7 +298,7 @@ fn run_with_cancel(
         );
     }
     let import_started = Instant::now();
-    let workspace = if action == "plan" && batch_cancel.is_some() {
+    let workspace = if action == "plan" && (batch_cancel.is_some() || prepare_deps) {
         archive::resolve_preview(input, cancel)?
     } else {
         archive::resolve_project(input, reuse_zip, cancel)?
@@ -299,14 +311,14 @@ fn run_with_cancel(
     } else {
         "Arşiv açıldı ve denetlendi"
     };
-    if reuse_zip && action == "plan" {
+    if reuse_zip && action == "plan" && !prepare_deps {
         r.say("log", status);
     }
     if input.is_file() && action == "build" {
         r.timing("import", status, import_started.elapsed().as_millis());
     }
     cancel.checkpoint()?;
-    let plan = profile::make(
+    let mut plan = profile::make(
         root,
         profile,
         jobs,
@@ -328,6 +340,34 @@ fn run_with_cancel(
         Target::Android { quick_publish:Some(_), .. } => r.say("plan","Android hızlı deneme debug APK üretir. Standart da debug ise ek hız kazanımı beklenmez."),
         _=>{}
     }
+    let mut python_setup = None;
+    let prepare_android = prepare_deps && matches!(plan.target, Target::Android { .. });
+    if prepare_deps {
+        match &plan.target {
+            Target::Python { .. } => {
+                python_setup = Some(provision_python::inspect(root, &plan.steps, r)?);
+            }
+            Target::Android { .. } => {
+                for note in android_tools::preview(root)? {
+                    r.say("plan", note);
+                }
+            }
+            _ => {
+                for note in tool_readiness::preview(root, &plan) {
+                    r.say("plan", note);
+                }
+                if action == "build" {
+                    tool_readiness::require_for_build(root, &plan)?;
+                }
+            }
+        }
+        if action == "plan" {
+            r.say(
+                "plan",
+                "Ön izleme: indirme, araç çalıştırma veya bağımlılık kurulumu yapılmayacak.",
+            );
+        }
+    }
     if matches!(
         plan.target,
         profile::Target::Cargo { .. }
@@ -346,6 +386,12 @@ fn run_with_cancel(
         r.say(
             "plan",
             "CMake için yerel ccache: .tezgah/ccache. Ağ önbelleği kapalı.",
+        );
+    }
+    if python_setup.is_some() {
+        r.say(
+            "plan",
+            "Aşağıdaki Python adımları hazırlık başarılı olursa Tezgâh’ın ayrı Python ortamında çalışır.",
         );
     }
     for step in &plan.steps {
@@ -367,7 +413,14 @@ fn run_with_cancel(
     if action == "build" {
         // execute checks cancellation before committing its output. A later
         // signal must not turn an already published build into a cancellation.
-        let outputs = engine::execute(&workspace, &plan, cancel, r)?;
+        let outputs = engine::execute(
+            &workspace,
+            &mut plan,
+            python_setup,
+            prepare_android,
+            cancel,
+            r,
+        )?;
         r.finish(&outputs, &plan, start.elapsed().as_millis());
     } else {
         cancel.checkpoint()?;

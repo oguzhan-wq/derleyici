@@ -1,4 +1,4 @@
-# Tezgâh 0.7.3
+# Tezgâh 0.7.4
 
 Tezgâh, proje türünü algılayan yerel bir derleme ve paketleme yöneticisidir. Kendi derleyicilerini icat etmez; yerelde kurulu araçları çalıştırır. Proje içeriğini sunucuya yüklemez. Derleme aracı kendi bağımlılıklarını indirmeye çalışabilir.
 
@@ -71,3 +71,14 @@ Ekonomi seçeneği desteklenen araçların eşzamanlı iş sayısını en çok i
 CMake projesinde Ninja istiyorsan `tezgah.json` içine `"cmake_generator": "ninja"` ekle. Bu seçenek kurulu bir Ninja ve derleyici ortamı gerektirir. [CMake ayarı ve çıktı dizinleri](docs/PROFILLER.md).
 
 Mevcut ccache kurulumuyla CMake’in Ninja veya Makefiles üreticisini kullanıyorsan komuta `--compiler-cache ccache` ekleyebilirsin. Önbellek proje klasörünün altında tutulur; Visual Studio üreticisinde bu seçenek yoktur. Windows’ta Ninja kullanan derleyici ortamı ve uygun C/C++ araç zinciri gerekir.
+
+
+## Eksik araçları hazırlama
+
+Kaynağı seçtikten sonra **Eksikleri hazırla** kutusunu aç. **Planı gör** sadece denetler; dosyanı çalıştırmaz, paket indirmez. **Derle** komutu güven onayından sonra bu hazırlığı uygular.
+
+- **Python:** Mevcut Python 3 üzerinden ayrı bir kullanıcı ortamı kurar. PyInstaller’ı ve proje kökündeki desteklenen `requirements.txt` satırlarında bildirilen paketleri kurar. Paket listesi yoksa yalnız PyInstaller hazırlanır; kaynak kodundaki içe aktarmalardan paket adı tahmin edilmez. Bu özellik Python yorumlayıcısını kurmaz.
+- **Android:** Projenin Gradle ve Android eklentisini inceleyip uyumlu yerel JDK’yı seçer. Tanınan Windows x64 projelerinde desteklenen JDK gerekirse Tezgâh alanına indirilebilir. Android SDK platformları ve lisans onayı ayrı kalır.
+- **Rust, Go, Node.js, CMake/C++ ve özel komut:** Gerekli araçlar önceden denetlenir. Proje için gelişigüzel kurucu çalıştırılmaz. Derleme onayından sonra Cargo, Go veya Gradle gibi mevcut araçlar kendi bağımlılıklarını indirebilir.
+
+Komut satırı: `tezgah plan --project KAYNAK --prepare-deps` veya `tezgah build --project KAYNAK --prepare-deps --trusted`. Sistem PATH’i değiştirilmez.
