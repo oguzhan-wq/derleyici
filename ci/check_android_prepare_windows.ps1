@@ -29,10 +29,17 @@ $env:LOCALAPPDATA = $local
 $env:PATH = Join-Path $env:SystemRoot 'System32'
 $env:GRADLE_USER_HOME = Join-Path $root 'Gradle'
 
+# Assert the environment as the native child sees it, not just PowerShell variables.
+if ((& (Join-Path $env:SystemRoot 'System32/cmd.exe') /d /c 'if defined JAVA_HOME echo FOUND') -contains 'FOUND') {
+    throw 'JAVA_HOME çocuk süreçten kaldırılmadı.'
+}
 $plan = & $cli plan --project $project --profile android --prepare-deps --json
 if ($LASTEXITCODE -or (Test-Path (Join-Path $local 'Tezgah/Jdk'))) {
     throw 'Android planı yazdı veya çalışmadı.'
 }
+$plan | ForEach-Object { $_ | ConvertFrom-Json } |
+    Where-Object { $_.message -match 'JDK|JAVA_HOME|Android SDK' } |
+    ForEach-Object { Write-Host $_.message }
 $apks = Join-Path $project 'app/build/outputs/apk/debug'
 if (Test-Path $apks) { throw 'Temiz denemede eski APK olmamalı.' }
 $cancel = Join-Path $root 'cancel'
@@ -41,10 +48,12 @@ if ($LASTEXITCODE) { $log | Select-Object -Last 16 | Write-Host; throw 'Otomatik
 $events = $log | ForEach-Object { $_ | ConvertFrom-Json }
 $last = $events[-1]
 if ($last.kind -ne 'result' -or $last.outputs.Count -ne 1) { throw 'APK sonucu eksik.' }
-$managed = Join-Path $local 'Tezgah/Jdk'
-if (!(Test-Path $managed) -or !(Get-ChildItem -LiteralPath $managed -Recurse -File -Filter java.exe | Select-Object -First 1)) {
-    throw 'Derleme, otomatik hazırlanan JDK’yı kullanmadı.'
-}
+$events | Where-Object { $_.message -match 'Microsoft JDK|Gradle için JDK|SHA-256' } |
+    ForEach-Object { Write-Host $_.message }
+$managed = Join-Path (Join-Path $local 'Tezgah') 'Jdk'
+$javaExe = @(Get-ChildItem -LiteralPath $managed -Recurse -File -Filter 'java.exe' -ErrorAction SilentlyContinue)
+if (!(Test-Path -LiteralPath $managed -PathType Container)) { throw "Yönetilen JDK dizini bulunamadı: $managed" }
+if ($javaExe.Count -ne 1) { throw "Yönetilen JDK'da beklenen java.exe yok: $($javaExe.Count)" }
 $apk = (Resolve-Path -LiteralPath $last.outputs[0]).Path
 if (!(Split-Path $apk -Parent).Equals((Resolve-Path $apks).Path, 'OrdinalIgnoreCase')) { throw 'APK yolu beklenen çıktıda değil.' }
 & $cli verify --file $apk --json
